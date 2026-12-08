@@ -1,0 +1,5 @@
+deepface>=0.0.100
+tf-keras>=2.16.0
+opencv-python>=4.9.0
+pandas>=2.2.0
+flask>=3.0.0

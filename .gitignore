@@ -1,0 +1,28 @@
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# Python cache & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Access control logs (private runtime records)
+access_log.csv
+
+# Exclude all personal photos and DeepFace embedding caches inside authorized_faces/
+authorized_faces/*
+!authorized_faces/.gitkeep
+*.pkl
+*.npz
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.env
