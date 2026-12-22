@@ -1,0 +1,14 @@
+# Core Biometric & Computer Vision
+deepface==0.0.105
+tf-keras==2.22.0
+opencv-python==5.1.0.95
+pandas==3.1.2
+
+# Web Framework, Environment & Production WSGI Server
+flask==3.1.3
+gunicorn==23.0.0
+python-dotenv==1.2.4
+
+# Database ORM (Local SQLite default + PostgreSQL production driver)
+SQLAlchemy==2.1.10
+psycopg2-binary==2.9.13

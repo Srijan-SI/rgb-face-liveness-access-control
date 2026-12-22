@@ -1,0 +1,45 @@
+# Environment & secrets (NEVER commit local credentials)
+.env
+.env.*
+!.env.example
+
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# Python cache & test artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Private biometric photos & face caches (keep only .gitkeep)
+authorized_faces/*
+!authorized_faces/.gitkeep
+*.pkl
+*.npz
+
+# Local audit logs & SQLite databases
+*.csv
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite*
+
+# Pre-trained neural network binary weights (auto-fetched at runtime)
+models/*.h5
+models/*.pth
+models/*.onnx
+*.h5
+*.pth
+*.onnx
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
