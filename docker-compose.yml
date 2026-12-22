@@ -1,0 +1,50 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: biometric-access-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-biometric_access}
+      POSTGRES_USER: ${POSTGRES_USER:-access_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-db-password}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-access_user} -d ${POSTGRES_DB:-biometric_access}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  biometric-access:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: biometric-access-app
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      APP_ENV: production
+      HOST: 0.0.0.0
+      PORT: 5001
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-access_user}:${POSTGRES_PASSWORD:-change-me-db-password}@postgres:5432/${POSTGRES_DB:-biometric_access}
+    ports:
+      - "${PORT:-5001}:5001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - deepface_weights:/home/appuser/.deepface/weights
+    # Uncomment on Linux edge hosts with a physical USB webcam attached:
+    # devices:
+    #   - /dev/video0:/dev/video0
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5001/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 45s
+
+volumes:
+  postgres_data:
+  deepface_weights:

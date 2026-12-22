@@ -1,6 +1,20 @@
 """
-SQLAlchemy engine & session manager supporting PostgreSQL via `DATABASE_URL`
-and defaulting cleanly to local SQLite for zero-config development.
+Module Purpose:
+    SQLAlchemy 2.x connection pool and transactional session manager supporting
+    local SQLite (default) and production PostgreSQL (`DATABASE_URL`).
+
+Invoked By:
+    `app/services/access_service.py` during startup initialization, user
+    enrollment/deletion, adaptive template storage, audit logging, and `/api/health`.
+
+Dependencies & Data Flow:
+    Accepts normalized `DATABASE_URL` from `app/config.py`, creates an engine
+    with dialect-appropriate pooling (`StaticPool` for in-memory SQLite;
+    `pool_pre_ping=True` for PostgreSQL), and provides `session_scope()` for
+    atomic commit/rollback semantics.
+
+Configurable Parameters:
+    `DATABASE_URL` (loaded from `.env`).
 """
 
 from __future__ import annotations
@@ -18,7 +32,7 @@ from app.db.models import Base
 
 
 class DatabaseManager:
-    """Thread-safe SQLAlchemy 2.x database manager for SQLite and PostgreSQL."""
+    """Thread-safe SQLAlchemy 2.x engine and session factory wrapper."""
 
     def __init__(self, database_url: str) -> None:
         self.database_url = normalize_database_url(database_url)
@@ -32,6 +46,7 @@ class DatabaseManager:
 
     @staticmethod
     def _create_engine(url: str) -> Engine:
+        """Instantiate an engine tuned for SQLite concurrency or PostgreSQL pooling."""
         if url.startswith("sqlite:"):
             kwargs: dict = {
                 "connect_args": {"check_same_thread": False},
@@ -41,7 +56,7 @@ class DatabaseManager:
                 kwargs["poolclass"] = StaticPool
             return create_engine(url, **kwargs)
 
-        # PostgreSQL / production pooled engine
+        # PostgreSQL / production pooled connection with pre-ping resilience
         return create_engine(
             url,
             pool_pre_ping=True,
@@ -52,15 +67,16 @@ class DatabaseManager:
 
     @property
     def dialect_name(self) -> str:
+        """Return active SQLAlchemy dialect name (`sqlite` or `postgresql`)."""
         return self.engine.dialect.name
 
     def init_db(self) -> None:
-        """Create all ORM tables idempotently."""
+        """Create all relational ORM tables idempotently if absent."""
         Base.metadata.create_all(self.engine)
 
     @contextmanager
     def session_scope(self) -> Iterator[Session]:
-        """Provide a transactional SQLAlchemy session scope."""
+        """Yield a transactional session that commits on success and rolls back on error."""
         session = self._session_factory()
         try:
             yield session
@@ -72,7 +88,7 @@ class DatabaseManager:
             session.close()
 
     def health_check(self) -> bool:
-        """Verify live database connectivity using a parameterized ping query."""
+        """Execute a lightweight `SELECT 1` probe to confirm database availability."""
         try:
             with self.engine.connect() as conn:
                 conn.execute(text("SELECT 1"))
@@ -81,4 +97,5 @@ class DatabaseManager:
             return False
 
     def dispose(self) -> None:
+        """Close all pooled database connections during graceful shutdown."""
         self.engine.dispose()

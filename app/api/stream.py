@@ -1,6 +1,20 @@
 """
-Video streaming, real-time Server-Sent Events (SSE), camera power toggle,
-and WebRTC frame analysis routes (`app/api/stream.py`).
+Module Purpose:
+    Real-time video and telemetry blueprint serving the host MJPEG stream
+    (`/video_feed`), Server-Sent Events telemetry (`/api/stream`), snapshot
+    status (`/api/status`), camera hardware toggle (`/api/camera/toggle`),
+    source-mode selector (`/api/source_mode`), and WebRTC frame analysis
+    (`/api/analyze_frame`).
+
+Invoked By:
+    Registered as `stream_bp` by `app/__init__.py`.
+
+Dependencies & Data Flow:
+    Streams annotated JPEG chunks and SSE JSON events from `AccessControlService`
+    and forwards inbound WebRTC frames strictly in RAM to `analyze_external_frame`.
+
+Configurable Parameters:
+    `MAX_UPLOAD_MB`, `FRAME_SKIP`, `IDLE_STANDBY_SEC`, `COOLDOWN_SEC`.
 """
 
 from __future__ import annotations
@@ -25,6 +39,7 @@ def _service() -> AccessControlService:
 
 @stream_bp.get("/video_feed")
 def video_feed():
+    """Stream host webcam MJPEG frames with EMA-smoothed bounding boxes."""
     svc = _service()
     return Response(
         svc.stream_manager.iter_mjpeg_frames(),
@@ -39,7 +54,7 @@ def video_feed():
 
 @stream_bp.get("/api/stream")
 def api_stream():
-    """Server-Sent Events (`text/event-stream`) pushing real-time biometric verdicts."""
+    """Push real-time biometric verdicts, live cooldown countdowns, and audit logs over SSE."""
     svc = _service()
     broadcaster = svc.broadcaster
 
@@ -63,12 +78,13 @@ def api_stream():
 
 @stream_bp.get("/api/status")
 def api_status():
+    """Return a single JSON snapshot of live biometric telemetry and recent audit logs."""
     return jsonify(_service().build_status_payload())
 
 
 @stream_bp.post("/api/camera/toggle")
 def api_camera_toggle():
-    """Power off (release webcam hardware) or restart the host webcam."""
+    """Release or re-open host webcam hardware cleanly from the web dashboard."""
     svc = _service()
     payload = request.get_json(silent=True)
     if payload is not None and not isinstance(payload, dict):
@@ -94,9 +110,11 @@ def api_camera_toggle():
 
 @stream_bp.post("/api/source_mode")
 def api_source_mode():
-    """Switch inference source between Host Webcam (`host`) and Browser WebRTC (`device`)."""
+    """Toggle inference source between Host Server Webcam (`host`) and Browser WebRTC (`device`)."""
     svc = _service()
     payload = request.get_json(silent=True) or {}
+    if not isinstance(payload, dict):
+        return jsonify({"ok": False, "error": "Invalid JSON body."}), 400
     mode = str(payload.get("mode", "host")).strip().lower()
     if mode not in {"host", "device"}:
         return jsonify({"ok": False, "error": "Mode must be 'host' or 'device'."}), 400
@@ -107,7 +125,7 @@ def api_source_mode():
 
 @stream_bp.post("/api/analyze_frame")
 def api_analyze_frame():
-    """Verify a live camera frame posted from any mobile/desktop browser via WebRTC."""
+    """Analyze a single WebRTC device-camera frame in RAM and return biometric verdict."""
     svc = _service()
     max_bytes = svc.settings.max_upload_mb * 1024 * 1024
 

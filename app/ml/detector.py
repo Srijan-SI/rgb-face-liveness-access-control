@@ -1,7 +1,25 @@
 """
-RetinaFace detection, generous vertical head-framing padding (+15% top/bottom),
-EMA + fast template bounding-box tracking, low-CPU MotionWakeDetector, and
-edge-clamped HUD overlay rendering.
+Module Purpose:
+    Computer vision front-end implementing RetinaFace detection, generous
+    vertical head-framing padding (+15% top/bottom), Laplacian focus scoring,
+    smooth 30+ FPS EMA/template bounding-box tracking, low-CPU motion standby
+    (`MotionWakeDetector`), webcam acquisition, and edge-clamped HUD overlays.
+
+Invoked By:
+    `app/ml/pipeline.py`, `app/ml/recognizer.py`, and
+    `app/services/access_service.py` (`HostCameraStreamManager`).
+
+Dependencies & Data Flow:
+    Consumes raw BGR `np.ndarray` frames in RAM -> downscales to 640x480 for
+    RetinaFace + MiniFASNet inference -> returns `FaceDetection` objects with
+    padded display coordinates and aligned uint8 BGR crops for downstream
+    CLAHE + ArcFace embedding extraction.
+
+Configurable Parameters:
+    `CAMERA_INDEX`, `INFERENCE_WIDTH`, `INFERENCE_HEIGHT`, `TARGET_FPS`,
+    `BOX_EMA_ALPHA`, `BOX_VERTICAL_PADDING_RATIO`, `BOX_HORIZONTAL_PADDING_RATIO`,
+    `BOX_STALE_TIMEOUT_SEC`, `MOTION_DIFF_THRESHOLD`, `MOTION_MIN_RATIO`,
+    `IDLE_STANDBY_SEC`.
 """
 
 from __future__ import annotations
@@ -27,7 +45,7 @@ Box = tuple[int, int, int, int]
 
 @dataclass(slots=True)
 class FaceDetection:
-    """Single detected face in original display space and 640x480 inference space."""
+    """Detected face geometry and aligned uint8 BGR crop held strictly in RAM."""
 
     box: Box                         # Padded (x, y, w, h) in display frame coordinates
     raw_box: Box                     # Tight RetinaFace (x, y, w, h) in display coordinates
@@ -39,7 +57,7 @@ class FaceDetection:
 
 
 def compute_sharpness(bgr_image: np.ndarray) -> float:
-    """Estimate focus sharpness via variance of the Laplacian."""
+    """Compute Laplacian variance on grayscale crop to reject motion-blurred frames."""
     if bgr_image is None or bgr_image.size == 0:
         return 0.0
     gray = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2GRAY)
@@ -54,8 +72,8 @@ def pad_face_box(
     horizontal_pad_ratio: float = 0.06,
 ) -> Box:
     """
-    Expand a tight face bounding box with +15% vertical top/bottom padding
-    so the full head and chin are framed cleanly without clipping.
+    Expand tight RetinaFace coordinates by +15% vertically (top and bottom)
+    so the subject's full head and chin remain framed cleanly without clipping.
     """
     x, y, w, h = box
     pad_y = int(round(h * vertical_pad_ratio))
@@ -69,6 +87,7 @@ def pad_face_box(
 
 
 def _ensure_uint8_bgr(face_img: np.ndarray) -> np.ndarray:
+    """Guarantee DeepFace crop outputs are contiguous uint8 BGR arrays for CLAHE."""
     if face_img.dtype != np.uint8:
         max_val = float(np.max(face_img)) if face_img.size > 0 else 1.0
         scaled = face_img * 255.0 if max_val <= 1.0 else face_img
@@ -84,8 +103,8 @@ def detect_faces(
     horizontal_pad_ratio: float = 0.06,
 ) -> tuple[np.ndarray, list[FaceDetection]]:
     """
-    Detect all faces using RetinaFace (and optionally MiniFASNet liveness) on a
-    resized 640x480 frame, returning `(infer_frame, detections)`.
+    Execute RetinaFace localization (and MiniFASNet passive liveness when
+    `anti_spoofing=True`) on a 640x480 resized frame for bounded latency.
     """
     orig_h, orig_w = frame.shape[:2]
     target_w, target_h = inference_size
@@ -162,9 +181,10 @@ def detect_faces(
 
 class SmoothBoxTracker:
     """
-    Smooth 30+ FPS bounding box tracker using quarter-resolution local template
-    matching between AI keyframes, Exponential Moving Average (EMA) smoothing,
-    and automatic stale-box expiration.
+    Inter-keyframe face bounding-box tracker combining quarter-resolution
+    normalized cross-correlation (`TM_CCOEFF_NORMED`) with Exponential Moving
+    Average (EMA) smoothing so overlays glide smoothly at 30+ FPS without lag
+    or stale sticking after the subject departs.
     """
 
     _TRACK_SCALE = 0.25
@@ -182,6 +202,7 @@ class SmoothBoxTracker:
         self._last_ai_update: float = 0.0
 
     def _to_small_gray(self, frame_bgr: np.ndarray) -> np.ndarray:
+        """Downscale frame to 25% grayscale so per-frame template matching stays <0.5ms."""
         h, w = frame_bgr.shape[:2]
         sw = max(32, int(round(w * self._TRACK_SCALE)))
         sh = max(24, int(round(h * self._TRACK_SCALE)))
@@ -205,6 +226,7 @@ class SmoothBoxTracker:
     def update_from_ai(
         self, frame_bgr: np.ndarray, boxes: list[Box], now: float | None = None
     ) -> None:
+        """Blend authoritative RetinaFace keyframe boxes via EMA and refresh template."""
         ts = time.monotonic() if now is None else now
         small_gray = self._to_small_gray(frame_bgr) if len(boxes) == 1 else None
 
@@ -241,6 +263,7 @@ class SmoothBoxTracker:
     def track_frame(
         self, frame_bgr: np.ndarray, now: float | None = None
     ) -> list[Box]:
+        """Update smoothed bounding-box coordinates on every intermediate display frame."""
         ts = time.monotonic() if now is None else now
         with self._lock:
             if not self._smoothed_boxes:
@@ -292,9 +315,9 @@ class SmoothBoxTracker:
 
 class MotionWakeDetector:
     """
-    Lightweight OpenCV frame-difference motion gate (`cv2.absdiff` on 160x120
-    grayscale) that pauses heavy neural inference after `idle_standby_sec`
-    seconds of no movement or face, saving ~70% idle CPU.
+    Lightweight frame-difference proximity gate (`cv2.absdiff` on blurred
+    160x120 grayscale frames) that suspends heavy neural inference after
+    `idle_standby_sec` seconds of stillness with no active face (~70% idle CPU reduction).
     """
 
     def __init__(
@@ -312,9 +335,11 @@ class MotionWakeDetector:
 
     @property
     def in_standby(self) -> bool:
+        """Return True when inference is currently suspended in low-CPU standby."""
         return self._in_standby
 
     def reset(self, now: float | None = None) -> None:
+        """Reset motion history when camera hardware initializes or restarts."""
         self._prev_gray = None
         self._last_activity_ts = time.monotonic() if now is None else now
         self._in_standby = False
@@ -325,7 +350,7 @@ class MotionWakeDetector:
         has_active_face: bool = False,
         now: float | None = None,
     ) -> tuple[bool, bool, float]:
-        """Return `(should_run_ai, just_woke_up, motion_ratio)`."""
+        """Evaluate motion delta and return `(should_run_ai, just_woke_up, motion_ratio)`."""
         ts = time.monotonic() if now is None else now
         if self._last_activity_ts is None:
             self._last_activity_ts = ts
@@ -359,7 +384,7 @@ class MotionWakeDetector:
 def open_webcam(
     preferred_index: int = 1, target_fps: int = 30
 ) -> tuple[cv2.VideoCapture | None, int | None]:
-    """Open preferred webcam index with automatic fallback across [1, 0, 2]."""
+    """Probe preferred webcam index first, falling back across `[1, 0, 2]`."""
     candidates = [preferred_index] + [
         idx for idx in CAMERA_FALLBACK_ORDER if idx != preferred_index
     ]
@@ -380,7 +405,7 @@ def draw_corner_box(
     color_bgr: tuple[int, int, int],
     thickness: int = 3,
 ) -> None:
-    """Draw a biometric reticle (subtle outline + crisp corner brackets)."""
+    """Render a precision biometric reticle (thin outline + corner brackets)."""
     x, y, w, h = box
     x2, y2 = x + w, y + h
     corner = max(14, min(32, int(min(w, h) * 0.2)))
@@ -403,6 +428,7 @@ def _fit_font_scale(
     min_scale: float = 0.36,
     thickness: int = 2,
 ) -> float:
+    """Dynamically shrink font scale so overlay labels never overflow frame edges."""
     scale = base_scale
     while scale > min_scale:
         (tw, _), _ = cv2.getTextSize(
@@ -422,7 +448,11 @@ def draw_box_badge(
     safe_top: int = 62,
     safe_bottom_margin: int = 50,
 ) -> Box:
-    """Draw a face status/cosine pill clamped strictly inside frame boundaries."""
+    """
+    Draw a status/cosine score badge anchored to `box` and clamped strictly
+    within `[12, frame_w - 12]` horizontally and `[safe_top, frame_h - 50]`
+    vertically so no characters ever clip at any frame boundary.
+    """
     fh, fw = frame.shape[:2]
     margin = 12
     max_text_w = max(80, fw - 2 * margin - 18)
@@ -482,10 +512,9 @@ def draw_hud_overlay(
     color_bgr: tuple[int, int, int],
     detail: str = "",
     fps: float | None = None,
-    show_quit_hint: bool = False,
     box_label: str = "",
 ) -> None:
-    """Draw smooth biometric reticle boxes, clamped badges, and auto-fitted HUD bars."""
+    """Render tracked biometric reticles, clamped badges, and auto-fitted HUD bars."""
     h, w = frame.shape[:2]
     margin = 16
     max_banner_w = max(120, w - 2 * margin)
@@ -530,15 +559,10 @@ def draw_hud_overlay(
             cv2.LINE_AA,
         )
 
-    footer_parts: list[str] = []
-    if show_quit_hint:
-        footer_parts.append("Press [Q] to quit")
     if fps is not None:
-        footer_parts.append(f"{fps:.1f} FPS")
-    if footer_parts:
         cv2.putText(
             frame,
-            "  |  ".join(footer_parts),
+            f"{fps:.1f} FPS",
             (margin, h - 6),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.42,

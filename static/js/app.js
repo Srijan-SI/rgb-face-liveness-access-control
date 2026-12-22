@@ -1,22 +1,31 @@
 /**
- * Executive Biometric Access Control — Real-Time SSE & WebRTC Controller
+ * Module Purpose:
+ *     Client-side controller for the RGB Biometric Office Access Control web
+ *     dashboard. Manages real-time Server-Sent Events (SSE) telemetry, Host
+ *     MJPEG vs. WebRTC Device Camera switching, 60 FPS canvas EMA overlays,
+ *     operator `ADMIN_API_KEY` session authentication, zero-photo 3-angle
+ *     enrollment, user deletion, and authenticated database CSV export.
  *
- * Key upgrades:
- *  - Native Server-Sent Events (EventSource `/api/stream`) for zero-lag real-time
- *    telemetry, live 15-second per-person cooldown countdowns, and immediate
- *    server-disconnect detection.
- *  - Instant dark "WEBCAM IS OFF" screen on CTRL+C / server stop or camera
- *    power-off, with automatic reconnection when the server returns.
- *  - One-click Camera Power Toggle (`POST /api/camera/toggle` or WebRTC stop).
- *  - Pixel-accurate WebRTC 60 FPS EMA bounding-box overlay (`object-fit: contain`).
- *  - Guided 1-click 3-angle auto-enrollment modal + 3-photo upload fallback.
+ * Invoked By:
+ *     Loaded via `<script src="/static/js/app.js">` in `templates/index.html`.
+ *
+ * Dependencies & Data Flow:
+ *     Subscribes to `GET /api/stream` (EventSource) -> updates Security Gate
+ *     verdict, Liveness %, Similarity %, 15s cooldown countdown, and searchable
+ *     Audit Log table. Sends authenticated `X-Admin-Key` requests to
+ *     `POST /api/register`, `POST /api/register_frame`, `DELETE /api/users/<folder>`,
+ *     and `GET /api/logs/export`.
+ *
+ * Configurable Parameters:
+ *     `EMA_ALPHA` (client canvas smoothing), `DEVICE_POLL_MS` (WebRTC cadence).
  */
 
 (() => {
   const EMA_ALPHA = 0.32;
   const DEVICE_POLL_MS = 260;
+  const ADMIN_KEY_STORAGE = "biometric_admin_api_key";
 
-  // DOM References (verified against templates/index.html)
+  // DOM References (verified 1:1 against templates/index.html)
   const viewport = document.getElementById("viewport");
   const hostStreamImg = document.getElementById("hostStreamImg");
   const deviceVideo = document.getElementById("deviceVideo");
@@ -31,6 +40,8 @@
   const btnSourceHost = document.getElementById("btnSourceHost");
   const btnSourceDevice = document.getElementById("btnSourceDevice");
   const btnCameraPower = document.getElementById("btnCameraPower");
+  const btnAdminAuth = document.getElementById("btnAdminAuth");
+  const btnExportCsv = document.getElementById("btnExportCsv");
 
   const camDot = document.getElementById("camDot");
   const camLabel = document.getElementById("camLabel");
@@ -68,6 +79,14 @@
   const uploadForm = document.getElementById("uploadForm");
   const uploadSubmitBtn = document.getElementById("uploadSubmitBtn");
 
+  // Operator Auth Modal DOM
+  const authModal = document.getElementById("authModal");
+  const closeAuthBtn = document.getElementById("closeAuthBtn");
+  const authForm = document.getElementById("authForm");
+  const adminKeyInput = document.getElementById("adminKeyInput");
+  const authSubmitBtn = document.getElementById("authSubmitBtn");
+  const authFeedback = document.getElementById("authFeedback");
+
   const poseButtons = {
     front: document.getElementById("poseFront"),
     left: document.getElementById("poseLeft"),
@@ -75,10 +94,12 @@
   };
 
   // Runtime State
-  let cameraMode = "host"; // "host" | "device"
+  let cameraMode = "host";
   let serverConnected = false;
   let hostCameraEnabled = true;
   let deviceCameraEnabled = false;
+  let adminAuthRequired = document.body?.dataset?.adminAuth !== "false";
+  let pendingAdminAction = null;
   let sseSource = null;
   let sseReconnectTimer = null;
   let hostStreamActive = false;
@@ -89,7 +110,7 @@
   let allRecentLogs = [];
   let lastUsersCount = -1;
 
-  // Client-side EMA box state for WebRTC device mode
+  // Client-side EMA box state for WebRTC mode
   let targetBoxes = [];
   let smoothedBoxes = [];
   let lastBoxTimestamp = 0;
@@ -124,18 +145,116 @@
     viewportNotice.classList.remove("hidden");
   }
 
-  function showEnrollFeedback(type, msg) {
+  function showBoxFeedback(el, type, msg) {
     if (!msg) {
-      enrollFeedback.classList.add("hidden");
+      el.classList.add("hidden");
       return;
     }
-    enrollFeedback.className = `feedback ${type}`;
-    enrollFeedback.textContent = msg;
-    enrollFeedback.classList.remove("hidden");
+    el.className = `feedback ${type}`;
+    el.textContent = msg;
+    el.classList.remove("hidden");
   }
 
   // ------------------------------------------------------------------------
-  // Offline Screen & Camera Power Button Helpers
+  // Operator Admin API Key Session Management (X-Admin-Key header)
+  // ------------------------------------------------------------------------
+  function getStoredAdminKey() {
+    return sessionStorage.getItem(ADMIN_KEY_STORAGE) || "";
+  }
+
+  function adminHeaders(extra = {}) {
+    const key = getStoredAdminKey();
+    return key ? { ...extra, "X-Admin-Key": key } : { ...extra };
+  }
+
+  function refreshAdminBadge() {
+    const hasKey = Boolean(getStoredAdminKey());
+    if (!adminAuthRequired) {
+      btnAdminAuth.textContent = "Admin Open (Dev)";
+      btnAdminAuth.classList.add("btn-auth-unlocked");
+      return;
+    }
+    if (hasKey) {
+      btnAdminAuth.textContent = "Admin Unlocked";
+      btnAdminAuth.classList.add("btn-auth-unlocked");
+    } else {
+      btnAdminAuth.textContent = "Unlock Admin";
+      btnAdminAuth.classList.remove("btn-auth-unlocked");
+    }
+  }
+
+  function promptAdminAuth(onSuccessCallback = null, noticeMsg = "") {
+    pendingAdminAction = onSuccessCallback;
+    adminKeyInput.value = getStoredAdminKey();
+    if (noticeMsg) {
+      showBoxFeedback(authFeedback, "error", noticeMsg);
+    } else {
+      showBoxFeedback(authFeedback, "", "");
+    }
+    authModal.classList.remove("hidden");
+    adminKeyInput.focus();
+  }
+
+  function handleAdminAuthRejected(retryCallback = null) {
+    // Evict stale or rejected operator key before prompting for re-authentication.
+    sessionStorage.removeItem(ADMIN_KEY_STORAGE);
+    refreshAdminBadge();
+    promptAdminAuth(
+      retryCallback,
+      "Administrative authorization required or key rejected. Enter valid ADMIN_API_KEY."
+    );
+  }
+
+  function ensureAdminReady(action) {
+    if (!adminAuthRequired || getStoredAdminKey()) {
+      action();
+      return;
+    }
+    promptAdminAuth(action);
+  }
+
+  btnAdminAuth.addEventListener("click", () => promptAdminAuth(null));
+  closeAuthBtn.addEventListener("click", () => authModal.classList.add("hidden"));
+  authModal.addEventListener("click", (e) => {
+    if (e.target === authModal) authModal.classList.add("hidden");
+  });
+
+  authForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const candidateKey = adminKeyInput.value.trim();
+    if (!candidateKey) return;
+    authSubmitBtn.disabled = true;
+    showBoxFeedback(authFeedback, "info", "Verifying administrative API key...");
+    try {
+      const res = await fetch("/api/auth/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Admin-Key": candidateKey },
+        body: JSON.stringify({ api_key: candidateKey }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.authenticated) {
+        sessionStorage.removeItem(ADMIN_KEY_STORAGE);
+        refreshAdminBadge();
+        showBoxFeedback(authFeedback, "error", data.error || "Invalid ADMIN_API_KEY.");
+        return;
+      }
+      sessionStorage.setItem(ADMIN_KEY_STORAGE, candidateKey);
+      refreshAdminBadge();
+      authModal.classList.add("hidden");
+      if (typeof pendingAdminAction === "function") {
+        const cb = pendingAdminAction;
+        pendingAdminAction = null;
+        cb();
+      }
+    } catch {
+      showBoxFeedback(authFeedback, "error", "Server unreachable during authentication.");
+    } finally {
+      authSubmitBtn.disabled = false;
+    }
+  });
+
+  // ------------------------------------------------------------------------
+  // Offline Screen & Camera Power Controls
   // ------------------------------------------------------------------------
   function showOfflineScreen(title, subtitle) {
     offlineTitle.textContent = title || "WEBCAM IS OFF";
@@ -189,16 +308,15 @@
     fpsBadge.textContent = "-- FPS";
     gateBadge.textContent = "OFFLINE";
     verdictTitle.textContent = "WEBCAM IS OFF — Server Disconnected";
-    verdictIdentity.textContent = "Waiting for Flask server to come back online...";
+    verdictIdentity.textContent = "Awaiting backend reconnection...";
     cooldownBadge.classList.add("hidden");
     livenessValue.textContent = "OFFLINE";
     livenessBar.style.width = "0%";
     similarityValue.textContent = "--";
     similarityBar.style.width = "0%";
-    telemetryDetail.textContent = "Connection lost (CTRL+C or server stopped). Auto-reconnecting...";
+    telemetryDetail.textContent = "SSE stream disconnected. Attempting automatic reconnect...";
   }
 
-  // If the MJPEG <img> drops unexpectedly, immediately hide any frozen frame
   hostStreamImg.addEventListener("error", () => {
     if (cameraMode === "host" && hostStreamActive) {
       stopHostImgStream();
@@ -212,9 +330,14 @@
   });
 
   // ------------------------------------------------------------------------
-  // Real-Time Telemetry & Audit Log Rendering
+  // Real-Time Telemetry & Database Audit Table Rendering
   // ------------------------------------------------------------------------
   function updateTelemetryUI(data) {
+    if (typeof data.admin_auth_required === "boolean") {
+      adminAuthRequired = data.admin_auth_required;
+      refreshAdminBadge();
+    }
+
     const state = data.state || "idle";
     latestDeviceState = state;
     setStateClass(telemetryCard, state);
@@ -235,20 +358,18 @@
         state === "warning" ? "SCANNING" : "STANDBY";
     }
 
-    // Verified identity line
     if (data.granted && data.name) {
       verdictIdentity.innerHTML =
         `Verified Employee: <strong>${escapeHtml(data.name)}</strong>` +
-        (data.adaptive_saved ? ` <span class="tag adaptive">+Adaptive Learned</span>` : "");
+        (data.adaptive_saved ? ` <span class="tag adaptive">+Adaptive Vector</span>` : "");
     } else if (data.standby) {
-      verdictIdentity.textContent = "Low-CPU proximity standby — move into view to resume";
+      verdictIdentity.textContent = "Low-CPU proximity standby — move into view to wake";
     } else if (data.name) {
       verdictIdentity.innerHTML = `Closest Candidate: <strong>${escapeHtml(data.name)}</strong> (Below security gate)`;
     } else {
       verdictIdentity.textContent = "Awaiting live single-person verification";
     }
 
-    // Live per-person 15-second cooldown countdown badge
     const cdSec = Number(data.cooldown_remaining_sec || 0);
     if (data.granted && cdSec > 0) {
       cooldownText.textContent = `Door Unlocked — Cooldown: ${cdSec}s`;
@@ -257,7 +378,6 @@
       cooldownBadge.classList.add("hidden");
     }
 
-    // Liveness Confidence Bar
     const liveness = data.liveness || "PENDING";
     const score = data.antispoof_score;
     if (score !== null && score !== undefined) {
@@ -277,7 +397,6 @@
       );
     }
 
-    // Identity Match Similarity % Bar
     if (data.similarity_pct !== null && data.similarity_pct !== undefined) {
       const sim = Math.max(0, Math.min(100, Number(data.similarity_pct)));
       const distStr =
@@ -295,7 +414,6 @@
 
     telemetryDetail.textContent = data.detail || "Monitoring live biometric feed...";
 
-    // Sync Host Camera status, stream visibility & power button
     if (cameraMode === "host") {
       hostCameraEnabled = Boolean(data.camera_enabled);
       updatePowerButtonUI(hostCameraEnabled);
@@ -315,7 +433,7 @@
         showOfflineScreen(
           "WEBCAM IS OFF",
           data.camera_enabled
-            ? "Host webcam unavailable — click 'This Device Camera' or Start Camera."
+            ? "Host webcam unavailable — switch to 'This Device Camera' or Start Camera."
             : "Camera paused — click 'Start Camera' to resume live scanning."
         );
       }
@@ -376,6 +494,53 @@
 
   logSearchInput.addEventListener("input", renderAuditLogs);
 
+  // Authenticated Database CSV Export (/api/logs/export)
+  async function exportLogsCsv() {
+    try {
+      const res = await fetch("/api/logs/export", {
+        headers: adminHeaders(),
+        cache: "no-store",
+      });
+      if (res.status === 401 || res.status === 403) {
+        handleAdminAuthRejected(exportLogsCsv);
+        return;
+      }
+      if (!res.ok) return;
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "biometric_audit_logs.csv";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch {
+      showNotice("Failed to export audit CSV from database.");
+    }
+  }
+
+  btnExportCsv.addEventListener("click", () => ensureAdminReady(exportLogsCsv));
+
+  async function deleteEnrolledUser(folder, displayName) {
+    if (!window.confirm(`Purge all biometric vectors for '${displayName}'?`)) return;
+    try {
+      const res = await fetch(`/api/users/${encodeURIComponent(folder)}`, {
+        method: "DELETE",
+        headers: adminHeaders(),
+      });
+      if (res.status === 401 || res.status === 403) {
+        handleAdminAuthRejected(() => deleteEnrolledUser(folder, displayName));
+        return;
+      }
+      if (res.ok) {
+        fetchUsers();
+      }
+    } catch {
+      showNotice("Network error while deleting user profile.");
+    }
+  }
+
   async function fetchUsers() {
     try {
       const res = await fetch("/api/users", { cache: "no-store" });
@@ -387,7 +552,7 @@
 
       if (!users.length) {
         usersList.innerHTML =
-          '<div class="empty-state">No employees enrolled yet. Click <strong>+ Enroll Employee</strong> above.</div>';
+          '<div class="empty-state">No vector profiles enrolled. Click <strong>+ Enroll Employee</strong> above.</div>';
         return;
       }
 
@@ -403,17 +568,34 @@
           return `
           <div class="user-row">
             <span class="user-name">${escapeHtml(u.name)}</span>
-            <div class="tag-group">${baseTags}${adaptiveTag}</div>
+            <div class="user-actions">
+              <div class="tag-group">${baseTags}${adaptiveTag}</div>
+              <button
+                class="btn-delete-user"
+                type="button"
+                data-folder="${escapeHtml(u.folder)}"
+                data-name="${escapeHtml(u.name)}"
+                title="Delete user vectors"
+              >Remove</button>
+            </div>
           </div>`;
         })
         .join("");
+
+      usersList.querySelectorAll(".btn-delete-user").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const folder = btn.dataset.folder;
+          const displayName = btn.dataset.name;
+          ensureAdminReady(() => deleteEnrolledUser(folder, displayName));
+        });
+      });
     } catch {
-      usersList.innerHTML = '<div class="empty-state">Failed to load registered employees.</div>';
+      usersList.innerHTML = '<div class="empty-state">Failed to load enrolled personnel.</div>';
     }
   }
 
   // ------------------------------------------------------------------------
-  // Real-Time Server-Sent Events (SSE) Connection (/api/stream)
+  // Real-Time Server-Sent Events (SSE) Telemetry Stream (/api/stream)
   // ------------------------------------------------------------------------
   function connectSSE() {
     if (sseSource) {
@@ -428,9 +610,7 @@
     es.onopen = () => {
       const wasDisconnected = !serverConnected;
       serverConnected = true;
-      if (wasDisconnected) {
-        fetchUsers();
-      }
+      if (wasDisconnected) fetchUsers();
     };
 
     es.onmessage = (event) => {
@@ -444,7 +624,7 @@
           renderAuditLogs();
         }
       } catch {
-        // Ignore malformed heartbeat
+        // Ignore non-JSON heartbeat payloads
       }
     };
 
@@ -678,8 +858,8 @@
   async function startDeviceCameraStream() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       showNotice(
-        "Browser camera access requires localhost or HTTPS (iOS/Android security rule). " +
-        "Use 'Host Webcam' mode over plain HTTP LAN, or open over localhost / HTTPS."
+        "Browser camera access requires localhost or HTTPS (browser secure-context policy). " +
+        "Use Host Webcam mode over plain HTTP LAN or terminate TLS via a reverse proxy."
       );
       showOfflineScreen("WEBCAM IS OFF", "Browser camera requires localhost or HTTPS.");
       camDot.className = "dot offline";
@@ -705,8 +885,8 @@
     } catch (err) {
       deviceCameraEnabled = false;
       updatePowerButtonUI(false);
-      showNotice(`Could not start this device's camera: ${err.message || err}`);
-      showOfflineScreen("WEBCAM IS OFF", "Camera permission denied or unavailable.");
+      showNotice(`Unable to acquire device camera: ${err.message || err}`);
+      showOfflineScreen("WEBCAM IS OFF", "Camera permission denied or hardware unavailable.");
       camDot.className = "dot offline";
       camLabel.textContent = "CAMERA PERMISSION DENIED";
     }
@@ -735,7 +915,7 @@
   btnSourceDevice.addEventListener("click", switchToDeviceMode);
 
   // ------------------------------------------------------------------------
-  // Guided 1-Click 3-Angle Enrollment Modal
+  // Zero-Photo Guided 1-Click 3-Angle Enrollment Modal
   // ------------------------------------------------------------------------
   function resetPoseUI() {
     Object.values(poseButtons).forEach((btn) => {
@@ -743,19 +923,18 @@
       btn.querySelector(".pose-status").textContent = "Pending";
     });
     countdownBox.classList.add("hidden");
-    showEnrollFeedback("", "");
+    showBoxFeedback(enrollFeedback, "", "");
   }
 
   openEnrollBtn.addEventListener("click", () => {
-    resetPoseUI();
-    enrollModal.classList.remove("hidden");
-    guidedNameInput.focus();
+    ensureAdminReady(() => {
+      resetPoseUI();
+      enrollModal.classList.remove("hidden");
+      guidedNameInput.focus();
+    });
   });
 
-  closeEnrollBtn.addEventListener("click", () => {
-    enrollModal.classList.add("hidden");
-  });
-
+  closeEnrollBtn.addEventListener("click", () => enrollModal.classList.add("hidden"));
   enrollModal.addEventListener("click", (e) => {
     if (e.target === enrollModal) enrollModal.classList.add("hidden");
   });
@@ -767,7 +946,7 @@
       const target = btn.dataset.tab;
       document.getElementById("tabGuided").classList.toggle("hidden", target !== "guided");
       document.getElementById("tabUpload").classList.toggle("hidden", target !== "upload");
-      showEnrollFeedback("", "");
+      showBoxFeedback(enrollFeedback, "", "");
     });
   });
 
@@ -778,21 +957,27 @@
       }
       const imgData = captureDeviceFrameBase64();
       if (!imgData) {
-        return { ok: false, error: "Camera frame not ready yet. Please try again." };
+        return { ok: false, error: "Camera frame not ready yet. Please retry." };
       }
       const res = await fetch("/api/register_frame", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: adminHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ name, angle, image: imgData }),
       });
+      if (res.status === 401 || res.status === 403) {
+        return { ok: false, authError: true, error: "Administrative authorization required." };
+      }
       return res.json();
     }
 
     const res = await fetch("/api/register", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: adminHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ name, mode: "capture_angle", angle }),
     });
+    if (res.status === 401 || res.status === 403) {
+      return { ok: false, authError: true, error: "Administrative authorization required." };
+    }
     return res.json();
   }
 
@@ -801,7 +986,7 @@
       if (poseButtons[a]) {
         poseButtons[a].classList.remove("active");
         poseButtons[a].classList.add("done");
-        poseButtons[a].querySelector(".pose-status").textContent = "Captured";
+        poseButtons[a].querySelector(".pose-status").textContent = "Stored";
       }
     });
   }
@@ -810,25 +995,30 @@
     btn.addEventListener("click", async () => {
       const name = guidedNameInput.value.trim();
       if (!name) {
-        showEnrollFeedback("error", "Enter the employee's name first.");
+        showBoxFeedback(enrollFeedback, "error", "Enter the employee's name first.");
         return;
       }
       btn.disabled = true;
       btn.classList.add("active");
-      showEnrollFeedback("info", `Capturing '${angle}' pose and verifying live face...`);
+      showBoxFeedback(enrollFeedback, "info", `Extracting '${angle}' embedding in RAM...`);
       try {
         const data = await captureSingleAngle(name, angle);
+        if (data.authError) {
+          btn.classList.remove("active");
+          handleAdminAuthRejected(null);
+          return;
+        }
         if (!data.ok) {
           btn.classList.remove("active");
-          showEnrollFeedback("error", data.error || `Failed to capture '${angle}' pose.`);
+          showBoxFeedback(enrollFeedback, "error", data.error || `Failed to capture '${angle}' pose.`);
           return;
         }
         markCapturedAngles(data.captured_angles);
-        showEnrollFeedback("success", data.message || `Captured '${angle}' angle!`);
+        showBoxFeedback(enrollFeedback, "success", data.message || `Stored '${angle}' vector!`);
         fetchUsers();
       } catch {
         btn.classList.remove("active");
-        showEnrollFeedback("error", "Network error while capturing pose.");
+        showBoxFeedback(enrollFeedback, "error", "Network error during pose capture.");
       } finally {
         btn.disabled = false;
       }
@@ -840,7 +1030,7 @@
   startAutoEnrollBtn.addEventListener("click", async () => {
     const name = guidedNameInput.value.trim();
     if (!name) {
-      showEnrollFeedback("error", "Enter the employee's name to begin 3-angle enrollment.");
+      showBoxFeedback(enrollFeedback, "error", "Enter the employee's name to initiate 3-angle enrollment.");
       return;
     }
 
@@ -869,33 +1059,41 @@
         let result = null;
         for (let attempt = 0; attempt < 3; attempt++) {
           result = await captureSingleAngle(name, step.angle);
-          if (result && result.ok) break;
+          if (result && (result.ok || result.authError)) break;
           await sleep(450);
+        }
+
+        if (result && result.authError) {
+          countdownBox.classList.add("hidden");
+          handleAdminAuthRejected(null);
+          return;
         }
 
         if (!result || !result.ok) {
           poseButtons[step.angle].classList.remove("active");
           countdownBox.classList.add("hidden");
-          showEnrollFeedback(
+          showBoxFeedback(
+            enrollFeedback,
             "error",
-            `Stopped at '${step.angle}': ${(result && result.error) || "Capture failed."}`
+            `Halted at '${step.angle}': ${(result && result.error) || "Capture failed."}`
           );
           return;
         }
 
         markCapturedAngles(result.captured_angles);
-        showEnrollFeedback("info", result.message || `Captured '${step.angle}'`);
+        showBoxFeedback(enrollFeedback, "info", result.message || `Stored '${step.angle}' vector`);
       }
 
       countdownBox.classList.add("hidden");
-      showEnrollFeedback(
+      showBoxFeedback(
+        enrollFeedback,
         "success",
-        `Enrollment complete for '${name}' — CLAHE ArcFace gallery refreshed!`
+        `Zero-photo enrollment complete for '${name}' — vectors stored in database!`
       );
       fetchUsers();
     } catch {
       countdownBox.classList.add("hidden");
-      showEnrollFeedback("error", "Unexpected error during guided auto-enrollment.");
+      showBoxFeedback(enrollFeedback, "error", "Unexpected error during guided enrollment.");
     } finally {
       startAutoEnrollBtn.disabled = false;
       Object.values(poseButtons).forEach((b) => (b.disabled = false));
@@ -906,27 +1104,36 @@
     uploadForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       uploadSubmitBtn.disabled = true;
-      showEnrollFeedback("info", "Validating 3 photos and indexing CLAHE ArcFace embeddings...");
+      showBoxFeedback(enrollFeedback, "info", "Extracting 512-D vectors in RAM (zero photos saved)...");
       try {
         const formData = new FormData(uploadForm);
-        const res = await fetch("/api/register", { method: "POST", body: formData });
-        const data = await res.json();
-        if (!res.ok || !data.ok) {
-          showEnrollFeedback("error", data.error || "Upload enrollment failed.");
+        const res = await fetch("/api/register", {
+          method: "POST",
+          headers: adminHeaders(),
+          body: formData,
+        });
+        if (res.status === 401 || res.status === 403) {
+          handleAdminAuthRejected(null);
           return;
         }
-        showEnrollFeedback("success", data.message || "Employee enrolled!");
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          showBoxFeedback(enrollFeedback, "error", data.error || "Upload enrollment failed.");
+          return;
+        }
+        showBoxFeedback(enrollFeedback, "success", data.message || "Employee enrolled!");
         uploadForm.reset();
         fetchUsers();
       } catch {
-        showEnrollFeedback("error", "Network error while uploading enrollment photos.");
+        showBoxFeedback(enrollFeedback, "error", "Network error during upload enrollment.");
       } finally {
         uploadSubmitBtn.disabled = false;
       }
     });
   }
 
-  // Boot Dashboard immediately via SSE + initial REST sync
+  // Initialize dashboard immediately
+  refreshAdminBadge();
   fetchUsers();
   connectSSE();
   switchToHostMode();

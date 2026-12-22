@@ -1,15 +1,25 @@
 """
-Explicit AI Model Registry (`app/ml/model_registry.py`).
+Module Purpose:
+    Declarative AI Model Registry cataloging every pre-trained open-source
+    biometric model (RetinaFace, MiniFASNet, ArcFace), verifying local weight
+    caches, and pre-loading singleton TensorFlow/Keras graphs before serving.
 
-Tracks every pre-trained open-source model used by the biometric pipeline
-(names, tasks, sources, expected weights, thresholds, and auto-download status).
-No binary model weights are committed to Git; DeepFace downloads and caches
-verified open-source weights cleanly into `~/.deepface/weights/` on first run
-or via `python scripts/download_models.py`.
+Invoked By:
+    `app/ml/pipeline.py` (`preload_models`), `app/services/access_service.py`
+    (`/api/health`), and `scripts/download_models.py`.
+
+Dependencies & Data Flow:
+    Queries `~/.deepface/weights/` (or `$DEEPFACE_HOME/.deepface/weights/`)
+    and invokes `DeepFace.build_model` to hydrate weights without committing
+    binary artifacts to version control.
+
+Configurable Parameters:
+    `DEEPFACE_HOME`, `ARC_COSINE_THRESHOLD`, `TOP2_MARGIN_THRESHOLD`.
 """
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,10 +36,12 @@ from app.config import (
     Settings,
 )
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True, slots=True)
 class ModelSpec:
-    """Declarative specification for a pre-trained open-source model."""
+    """Immutable metadata describing a pre-trained open-source neural model."""
 
     key: str
     display_name: str
@@ -50,7 +62,7 @@ MODEL_MANIFEST: tuple[ModelSpec, ...] = (
         version="InsightFace / retina-face 0.0.19",
         source_repo="https://github.com/deepinsight/insightface",
         expected_weight_globs=("retinaface*.h5",),
-        purpose="High-accuracy face localization & strict single-person enforcement",
+        purpose="High-precision face localization and strict single-person enforcement",
     ),
     ModelSpec(
         key="liveness",
@@ -60,7 +72,7 @@ MODEL_MANIFEST: tuple[ModelSpec, ...] = (
         version="MiniFASNetV2 + MiniFASNetV1SE",
         source_repo="https://github.com/minivision-ai/Silent-Face-Anti-Spoofing",
         expected_weight_globs=("*MiniFASNet*", "*fasnet*"),
-        purpose="RGB passive liveness detection blocking printed photos, screens, and replays",
+        purpose="Passive RGB liveness classification rejecting printed photos, screens, and replays",
     ),
     ModelSpec(
         key="recognizer",
@@ -70,19 +82,20 @@ MODEL_MANIFEST: tuple[ModelSpec, ...] = (
         version="InsightFace ArcFace (cosine)",
         source_repo="https://github.com/deepinsight/insightface",
         expected_weight_globs=("arcface_weights*.h5",),
-        purpose="512-D angular-margin face embeddings with CLAHE + twin-safe separation",
+        purpose="512-D angular-margin embeddings paired with LAB-CLAHE normalization and twin-safe thresholding",
     ),
 )
 
 
 def get_weights_dir() -> Path:
-    """Return the local DeepFace model weights cache directory."""
+    """Resolve DeepFace's local model weight cache directory."""
     home = os.getenv("DEEPFACE_HOME")
     base = Path(home).expanduser() if home else Path.home()
     return base / ".deepface" / "weights"
 
 
 def _find_cached_weights(weights_dir: Path, globs: tuple[str, ...]) -> list[str]:
+    """Return non-empty cached weight filenames matching any pattern in `globs`."""
     if not weights_dir.exists():
         return []
     found: list[str] = []
@@ -94,7 +107,7 @@ def _find_cached_weights(weights_dir: Path, globs: tuple[str, ...]) -> list[str]
 
 
 def get_manifest_status(settings: Settings | None = None) -> list[dict[str, Any]]:
-    """Return structured metadata + local weight presence for every model."""
+    """Produce a structured manifest snapshot for `/api/health` and provisioning CLI."""
     weights_dir = get_weights_dir()
     items: list[dict[str, Any]] = []
     for spec in MODEL_MANIFEST:
@@ -119,8 +132,8 @@ def get_manifest_status(settings: Settings | None = None) -> list[dict[str, Any]
 
 def preload_all_models() -> list[dict[str, Any]]:
     """
-    Build all 3 DeepFace singleton models (ArcFace, RetinaFace, MiniFASNet) and
-    run a lightweight warm-up pass so live inference has zero cold-start stutter.
+    Build all singleton DeepFace models and execute synthetic warm-up passes
+    so TensorFlow graph tracing completes prior to live camera streaming.
     """
     for spec in MODEL_MANIFEST:
         DeepFace.build_model(spec.deepface_name, task=spec.task)
@@ -133,8 +146,9 @@ def preload_all_models() -> list[dict[str, Any]]:
             enforce_detection=False,
             anti_spoofing=True,
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        # Synthetic blank frames contain no face; graph tracing still completes.
+        logger.debug("Detector warm-up synthetic pass note: %s", exc)
 
     try:
         DeepFace.represent(
@@ -144,7 +158,7 @@ def preload_all_models() -> list[dict[str, Any]]:
             enforce_detection=False,
             align=False,
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Recognizer warm-up synthetic pass note: %s", exc)
 
     return get_manifest_status()

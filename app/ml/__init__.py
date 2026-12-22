@@ -1,4 +1,16 @@
-"""Machine learning package for RGB Biometric Office Access Control."""
+"""
+Module Purpose:
+    Public exports for the `app.ml` computer-vision and biometric inference package.
+
+Invoked By:
+    `app/services/access_service.py`, `app/api/users.py`, and `tests/`.
+
+Dependencies & Data Flow:
+    Re-exports detector, liveness, recognizer, model registry, and pipeline primitives.
+
+Configurable Parameters:
+    Configured via `app.config.Settings`.
+"""
 
 from app.ml.detector import (
     FaceDetection,
@@ -25,8 +37,6 @@ from app.ml.recognizer import (
     TemplateRecord,
     apply_clahe_luminance,
     cosine_to_similarity_pct,
-    list_registered_users,
-    sanitize_person_name,
     validate_and_sanitize_name,
     validate_frame_for_registration,
 )
@@ -52,11 +62,9 @@ __all__ = [
     "draw_hud_overlay",
     "evaluate_liveness",
     "get_manifest_status",
-    "list_registered_users",
     "open_webcam",
     "pad_face_box",
     "preload_all_models",
-    "sanitize_person_name",
     "validate_and_sanitize_name",
     "validate_frame_for_registration",
 ]

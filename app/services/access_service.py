@@ -1,27 +1,40 @@
 """
-Business logic service layer (`app/services/access_service.py`).
+Module Purpose:
+    Central service layer (`AccessControlService`) decoupling Flask HTTP routes
+    from SQLAlchemy persistence, Fernet embedding encryption at rest, zero-photo
+    biometric enrollment/deletion, host webcam streaming, and SSE broadcasting.
 
-Cleanly separates Flask API blueprints from the SQLAlchemy persistence layer,
-CSV audit mirror, ML biometric pipeline, host camera streaming manager, and
-real-time Server-Sent Events broadcaster.
+Invoked By:
+    `app/__init__.py` (factory wiring), `app/api/routes.py`,
+    `app/api/stream.py`, and `app/api/users.py`.
+
+Dependencies & Data Flow:
+    Hydrates encrypted 512-D vectors from `app/db` (`User`, `FaceEmbedding`)
+    into `app/ml/pipeline.py` -> runs 30+ FPS `HostCameraStreamManager` with
+    `MotionWakeDetector` -> persists verified grants exclusively to SQLAlchemy
+    `AccessLog` -> pushes live JSON telemetry to browsers via `TelemetryBroadcaster`.
+    Raw facial images are never written to disk.
+
+Configurable Parameters:
+    All runtime settings via `app.config.Settings` (loaded from `.env`).
 """
 
 from __future__ import annotations
 
 import base64
 import csv
-import json
+import io
+import logging
 import math
 import socket
 import threading
 import time
-from datetime import datetime
-from pathlib import Path
 from typing import Any, Iterator
 
 import cv2
 import numpy as np
 from sqlalchemy import desc, select
+from sqlalchemy.orm import joinedload
 
 from app.config import (
     COLOR_AMBER,
@@ -38,6 +51,7 @@ from app.config import (
     REQUIRED_ANGLES,
     Settings,
 )
+from app.db.crypto import EmbeddingCipher
 from app.db.database import DatabaseManager
 from app.db.models import AccessLog, DeviceNode, FaceEmbedding, User, utc_now
 from app.ml.detector import (
@@ -50,17 +64,20 @@ from app.ml.model_registry import get_manifest_status
 from app.ml.pipeline import AccessDecision, AsyncInferenceWorker, BiometricPipeline
 from app.ml.recognizer import (
     TemplateRecord,
+    compute_mean_luminance,
+    extract_arcface_embedding,
     folder_to_display_name,
-    list_registered_users,
     validate_and_sanitize_name,
     validate_frame_for_registration,
 )
 
-CSV_COLUMNS = ("timestamp", "name", "distance_score", "status")
+logger = logging.getLogger(__name__)
+
+CSV_COLUMNS = ("timestamp", "name", "distance_score", "liveness_score", "status")
 
 
 def get_local_lan_ip() -> str:
-    """Detect the host's local Wi-Fi/LAN IP address for cross-device URLs."""
+    """Resolve the host interface's LAN IPv4 address for mobile WebRTC access."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.connect(("8.8.8.8", 80))
@@ -71,12 +88,13 @@ def get_local_lan_ip() -> str:
         sock.close()
 
 
-def decode_base64_image(data_url: str, max_bytes: int) -> tuple[np.ndarray | None, str | None]:
-    """Safely decode a base64 / data-URL image with strict size & corruption checks."""
+def decode_base64_image(
+    data_url: str, max_bytes: int
+) -> tuple[np.ndarray | None, str | None]:
+    """Decode a base64 / data-URL image strictly in RAM with size & integrity validation."""
     if not isinstance(data_url, str) or not data_url.strip():
         return None, "Missing image payload."
     encoded = data_url.split(",", 1)[1] if "," in data_url else data_url
-    # Base64 expands bytes by ~4/3
     if len(encoded) > int(max_bytes * 1.4):
         return None, "Image payload exceeds maximum allowed size."
     try:
@@ -92,8 +110,10 @@ def decode_base64_image(data_url: str, max_bytes: int) -> tuple[np.ndarray | Non
     return img, None
 
 
-def decode_uploaded_file(file_storage, max_bytes: int) -> tuple[np.ndarray | None, str | None]:
-    """Safely decode a multipart FileStorage image with size & corruption checks."""
+def decode_uploaded_file(
+    file_storage, max_bytes: int
+) -> tuple[np.ndarray | None, str | None]:
+    """Decode a multipart uploaded image strictly in RAM without writing to disk."""
     if file_storage is None:
         return None, "Missing uploaded image file."
     raw_bytes = file_storage.read(max_bytes + 1)
@@ -109,6 +129,7 @@ def decode_uploaded_file(file_storage, max_bytes: int) -> tuple[np.ndarray | Non
 
 
 def _make_placeholder_jpeg(headline: str, subtitle: str, width: int, height: int) -> bytes:
+    """Generate a dark-slate status frame when the host webcam is offline or paused."""
     canvas = np.zeros((height, width, 3), dtype=np.uint8)
     canvas[:] = COLOR_DARK
     (hw, _), _ = cv2.getTextSize(headline, cv2.FONT_HERSHEY_SIMPLEX, 0.85, 2)
@@ -138,7 +159,7 @@ def _make_placeholder_jpeg(headline: str, subtitle: str, width: int, height: int
 
 
 class TelemetryBroadcaster:
-    """Thread-safe pub/sub condition driving instant SSE `/api/stream` events."""
+    """Thread-safe condition variable driving low-latency SSE `/api/stream` pushes."""
 
     def __init__(self) -> None:
         self._cond = threading.Condition()
@@ -169,6 +190,7 @@ class TelemetryBroadcaster:
 
 
 def build_box_label(decision: AccessDecision, cooldown_sec: int) -> str:
+    """Format compact, non-clipping label text for the per-face bounding-box badge."""
     if decision.granted and decision.matched_name:
         parts = [decision.matched_name]
         if decision.distance_score is not None:
@@ -190,7 +212,7 @@ def build_box_label(decision: AccessDecision, cooldown_sec: int) -> str:
 class HostCameraStreamManager:
     """
     Single-reader background webcam loop for Host Server Webcam mode with
-    low-CPU motion standby, EMA + template tracking, and one-click power toggle.
+    low-CPU motion standby, EMA + template tracking, and hardware power toggle.
     """
 
     def __init__(
@@ -236,6 +258,7 @@ class HostCameraStreamManager:
         self._paused_for_device_mode = False
 
     def start(self) -> bool:
+        """Open host webcam hardware (with `[1, 0, 2]` fallback) and begin 30+ FPS loop."""
         with self._power_lock:
             if self._camera_online and self._thread and self._thread.is_alive():
                 return True
@@ -293,6 +316,7 @@ class HostCameraStreamManager:
             return True
 
     def power_off(self) -> None:
+        """Stop background threads, release webcam hardware, and enter WEBCAM IS OFF state."""
         with self._power_lock:
             self._stop_event.set()
             with self._cond:
@@ -342,12 +366,14 @@ class HostCameraStreamManager:
             self._broadcaster.publish()
 
     def stop(self) -> None:
+        """Release camera hardware and terminate active SSE subscribers cleanly."""
         self.power_off()
         self._broadcaster.close()
 
     def toggle_power(
         self, desired_enabled: bool | None = None
     ) -> tuple[bool, bool, int | None]:
+        """Toggle or explicitly set host webcam power state."""
         target = (not self.camera_enabled) if desired_enabled is None else desired_enabled
         if target:
             self.start()
@@ -356,6 +382,7 @@ class HostCameraStreamManager:
         return self.camera_enabled, self.camera_online, self.active_camera
 
     def set_inference_paused(self, paused: bool) -> None:
+        """Suspend host inference when browser WebRTC camera mode is active."""
         with self._lock:
             self._paused_for_device_mode = paused
 
@@ -380,12 +407,14 @@ class HostCameraStreamManager:
             return self._fps
 
     def get_latest_raw_frame(self) -> np.ndarray | None:
+        """Return a thread-safe in-RAM copy of the latest raw BGR webcam frame."""
         with self._lock:
             if self._latest_raw_frame is None:
                 return None
             return self._latest_raw_frame.copy()
 
     def iter_mjpeg_frames(self) -> Iterator[bytes]:
+        """Yield multipart MJPEG frames for `/video_feed` clients."""
         last_seq = -1
         while not self._broadcaster.is_closed:
             with self._cond:
@@ -496,23 +525,24 @@ class HostCameraStreamManager:
 
 class AccessControlService:
     """
-    Central application service coordinating SQLAlchemy persistence, CSV audit
-    mirroring, biometric ML pipeline, enrollment validation, SSE telemetry,
-    and host camera lifecycle.
+    Zero-photo biometric access control orchestrator backed exclusively by
+    SQLAlchemy (`User`, `FaceEmbedding`, `DeviceNode`, `AccessLog`) with optional
+    Fernet encryption at rest.
     """
 
     def __init__(self, settings: Settings, start_hardware: bool = True) -> None:
         self.settings = settings
-        self.settings.db_dir.mkdir(parents=True, exist_ok=True)
         self.lan_url = f"http://{get_local_lan_ip()}:{settings.port}"
-        self._csv_lock = threading.Lock()
+        self.cipher = EmbeddingCipher(settings.embedding_encryption_key)
 
-        # 1. Database layer (SQLite default / PostgreSQL via DATABASE_URL)
+        # 1. Relational database initialization (SQLite local / PostgreSQL production)
         self.db = DatabaseManager(settings.database_url)
         self.db.init_db()
-        self._device_node_pk: int | None = self._register_device_node("offline", "initializing")
+        self._device_node_pk: int | None = self._register_device_node(
+            "offline", "initializing"
+        )
 
-        # 2. Real-time SSE broadcaster & ML pipeline
+        # 2. SSE broadcaster & zero-photo biometric pipeline
         self.broadcaster = TelemetryBroadcaster()
         self.pipeline = BiometricPipeline(
             settings=settings,
@@ -537,25 +567,27 @@ class AccessControlService:
             on_device_status=self._update_device_node_status,
         )
 
-        # Sync existing local gallery folders into SQLAlchemy Users table
-        self._sync_users_from_disk()
+        # Hydrate in-memory vector gallery strictly from relational DB
+        self.hydrate_embeddings_from_db()
 
         if start_hardware:
             self.pipeline.preload_models()
-            self._sync_embeddings_to_db()
             self.stream_manager.start()
 
     def shutdown(self) -> None:
+        """Gracefully release camera hardware, worker threads, and DB pools."""
         self.stream_manager.stop()
         self.db.dispose()
 
     # ------------------------------------------------------------------
-    # Database Persistence Helpers (Parameterized SQLAlchemy ORM)
+    # Relational Database Operations (Parameterized SQLAlchemy 2.x)
     # ------------------------------------------------------------------
     def _register_device_node(self, status: str, camera_source: str) -> int | None:
         with self.db.session_scope() as session:
             node = session.execute(
-                select(DeviceNode).where(DeviceNode.node_id == self.settings.device_node_id)
+                select(DeviceNode).where(
+                    DeviceNode.node_id == self.settings.device_node_id
+                )
             ).scalar_one_or_none()
             if node is None:
                 node = DeviceNode(
@@ -577,68 +609,84 @@ class AccessControlService:
     def _update_device_node_status(self, status: str, camera_source: str) -> None:
         try:
             self._register_device_node(status, camera_source)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("DeviceNode heartbeat update failed (%s): %s", status, exc)
 
-    def _sync_users_from_disk(self) -> None:
-        disk_users = list_registered_users(self.settings.db_dir)
-        if not disk_users:
-            return
+    def hydrate_embeddings_from_db(self) -> int:
+        """Load all active users' 512-D vectors from SQLAlchemy into RAM (decrypting if encrypted)."""
+        records: list[TemplateRecord] = []
         with self.db.session_scope() as session:
-            for item in disk_users:
-                existing = session.execute(
-                    select(User).where(User.folder_name == item["folder"])
-                ).scalar_one_or_none()
-                if existing is None:
-                    session.add(
-                        User(
-                            folder_name=item["folder"],
-                            display_name=item["name"],
-                            is_active=True,
-                        )
+            rows = (
+                session.execute(
+                    select(FaceEmbedding)
+                    .options(joinedload(FaceEmbedding.user))
+                    .join(User, FaceEmbedding.user_id == User.id)
+                    .where(User.is_active.is_(True))
+                )
+                .scalars()
+                .all()
+            )
+            for row in rows:
+                try:
+                    vec = self.cipher.deserialize(row.embedding_json)
+                except Exception as exc:
+                    # Log key mismatch or corrupt payload explicitly without crashing boot
+                    logger.error(
+                        "Skipping unreadable FaceEmbedding id=%s (%s): %s",
+                        row.id,
+                        row.image_rel_path,
+                        exc,
                     )
-
-    def _sync_embeddings_to_db(self) -> None:
-        records = self.pipeline.recognizer.get_records_snapshot()
-        if not records:
-            return
-        with self.db.session_scope() as session:
-            for rec in records:
-                self._upsert_template_in_session(session, rec)
+                    continue
+                records.append(
+                    TemplateRecord(
+                        folder=row.user.folder_name,
+                        display_name=row.user.display_name,
+                        angle=row.angle,
+                        template_key=row.image_rel_path,
+                        embedding=vec,
+                        mean_luminance=float(row.mean_luminance),
+                        is_adaptive=bool(row.is_adaptive),
+                    )
+                )
+        return self.pipeline.recognizer.load_records(records)
 
     def _persist_single_template(self, rec: TemplateRecord) -> None:
+        """Persist a single zero-photo embedding vector (base or adaptive) into SQLAlchemy."""
+        encrypted_payload = self.cipher.serialize(rec.embedding)
         with self.db.session_scope() as session:
-            self._upsert_template_in_session(session, rec)
-
-    @staticmethod
-    def _upsert_template_in_session(session, rec: TemplateRecord) -> None:
-        user = session.execute(
-            select(User).where(User.folder_name == rec.folder)
-        ).scalar_one_or_none()
-        if user is None:
-            user = User(folder_name=rec.folder, display_name=rec.display_name, is_active=True)
-            session.add(user)
-            session.flush()
-
-        angle = Path(rec.rel_path).stem.lower()
-        existing = session.execute(
-            select(FaceEmbedding).where(FaceEmbedding.image_rel_path == rec.rel_path)
-        ).scalar_one_or_none()
-        emb_json = json.dumps([round(float(x), 6) for x in rec.embedding.tolist()])
-        if existing is None:
-            session.add(
-                FaceEmbedding(
-                    user_id=user.id,
-                    angle=angle,
-                    image_rel_path=rec.rel_path,
-                    embedding_json=emb_json,
-                    mean_luminance=rec.mean_luminance,
-                    is_adaptive=angle.startswith("adaptive_"),
+            user = session.execute(
+                select(User).where(User.folder_name == rec.folder)
+            ).scalar_one_or_none()
+            if user is None:
+                user = User(
+                    folder_name=rec.folder,
+                    display_name=rec.display_name,
+                    is_active=True,
                 )
-            )
-        else:
-            existing.embedding_json = emb_json
-            existing.mean_luminance = rec.mean_luminance
+                session.add(user)
+                session.flush()
+
+            existing = session.execute(
+                select(FaceEmbedding).where(
+                    FaceEmbedding.image_rel_path == rec.template_key
+                )
+            ).scalar_one_or_none()
+            if existing is None:
+                session.add(
+                    FaceEmbedding(
+                        user_id=user.id,
+                        angle=rec.angle,
+                        image_rel_path=rec.template_key,
+                        embedding_json=encrypted_payload,
+                        mean_luminance=rec.mean_luminance,
+                        is_adaptive=rec.is_adaptive,
+                    )
+                )
+            else:
+                existing.embedding_json = encrypted_payload
+                existing.mean_luminance = rec.mean_luminance
+                existing.is_adaptive = rec.is_adaptive
 
     def _persist_grant_event(
         self,
@@ -647,8 +695,7 @@ class AccessControlService:
         distance_score: float,
         liveness_score: float,
     ) -> None:
-        """Persist an ACCESS GRANTED audit row to both SQLAlchemy DB and access_log.csv."""
-        # 1. SQLAlchemy database row
+        """Write an immutable `ACCESS GRANTED` record strictly to SQLAlchemy `access_logs`."""
         with self.db.session_scope() as session:
             user_id: int | None = None
             if folder_name:
@@ -668,78 +715,126 @@ class AccessControlService:
                 )
             )
 
-        # 2. Mirror to local access_log.csv for lightweight CLI / download parity
-        with self._csv_lock:
-            log_path = self.settings.log_file
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            exists = log_path.exists() and log_path.stat().st_size > 0
-            timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            with log_path.open("a", newline="", encoding="utf-8") as f:
-                writer = csv.writer(f)
-                if not exists:
-                    writer.writerow(CSV_COLUMNS)
-                writer.writerow([timestamp, person_name, f"{distance_score:.4f}", "ACCESS GRANTED"])
-
     # ------------------------------------------------------------------
-    # Query & Telemetry Serialization
+    # Query, User Management & Database-Backed CSV Export
     # ------------------------------------------------------------------
     def get_recent_logs(self, limit: int = 50) -> list[dict[str, str]]:
-        """Read recent access audit entries from SQLAlchemy (with CSV fallback)."""
+        """Query the latest audit entries directly from SQLAlchemy `access_logs`."""
         with self.db.session_scope() as session:
-            rows = session.execute(
-                select(AccessLog).order_by(desc(AccessLog.created_at)).limit(limit)
-            ).scalars().all()
-            if rows:
-                return [
-                    {
-                        "timestamp": r.created_at.astimezone().strftime("%Y-%m-%d %H:%M:%S"),
-                        "name": r.person_name,
-                        "distance_score": (
-                            f"{r.distance_score:.4f}" if r.distance_score is not None else ""
-                        ),
-                        "status": r.status,
-                    }
-                    for r in rows
-                ]
+            rows = (
+                session.execute(
+                    select(AccessLog).order_by(desc(AccessLog.created_at)).limit(limit)
+                )
+                .scalars()
+                .all()
+            )
+            return [
+                {
+                    "timestamp": r.created_at.astimezone().strftime("%Y-%m-%d %H:%M:%S"),
+                    "name": r.person_name,
+                    "distance_score": (
+                        f"{r.distance_score:.4f}" if r.distance_score is not None else ""
+                    ),
+                    "liveness_score": (
+                        f"{r.liveness_score:.2f}" if r.liveness_score is not None else ""
+                    ),
+                    "status": r.status,
+                }
+                for r in rows
+            ]
 
-        # Fallback to existing legacy access_log.csv entries if DB table is fresh
-        log_path = self.settings.log_file
-        if not log_path.exists() or log_path.stat().st_size == 0:
-            return []
-        with self._csv_lock:
-            try:
-                with log_path.open("r", newline="", encoding="utf-8") as f:
-                    reader = csv.DictReader(f)
-                    parsed = [
-                        {
-                            "timestamp": (row.get("timestamp") or "").strip(),
-                            "name": (row.get("name") or "").strip(),
-                            "distance_score": (row.get("distance_score") or "").strip(),
-                            "status": (row.get("status") or "").strip(),
-                        }
-                        for row in reader
-                        if row and any(row.values())
+    def iter_logs_csv(self) -> Iterator[str]:
+        """Yield RFC-4180 CSV rows directly from SQLAlchemy `access_logs` in constant memory."""
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(CSV_COLUMNS)
+        yield buf.getvalue()
+        buf.seek(0)
+        buf.truncate(0)
+
+        with self.db.session_scope() as session:
+            stream = (
+                session.execute(select(AccessLog).order_by(desc(AccessLog.created_at)))
+                .scalars()
+                .yield_per(500)
+            )
+            for r in stream:
+                writer.writerow(
+                    [
+                        r.created_at.astimezone().strftime("%Y-%m-%d %H:%M:%S"),
+                        r.person_name,
+                        f"{r.distance_score:.4f}" if r.distance_score is not None else "",
+                        f"{r.liveness_score:.2f}" if r.liveness_score is not None else "",
+                        r.status,
                     ]
-                return list(reversed(parsed[-limit:]))
-            except OSError:
-                return []
+                )
+                yield buf.getvalue()
+                buf.seek(0)
+                buf.truncate(0)
 
     def export_logs_csv(self) -> str:
-        log_path = self.settings.log_file
-        with self._csv_lock:
-            if log_path.exists() and log_path.stat().st_size > 0:
-                return log_path.read_text(encoding="utf-8")
-        lines = [",".join(CSV_COLUMNS)]
-        for row in reversed(self.get_recent_logs(limit=1000)):
-            lines.append(
-                f"{row['timestamp']},{row['name']},{row['distance_score']},{row['status']}"
-            )
-        return "\n".join(lines) + "\n"
+        """Materialize the streamed RFC-4180 CSV export as a string for direct callers."""
+        return "".join(self.iter_logs_csv())
 
     def list_users(self) -> list[dict[str, Any]]:
-        return list_registered_users(self.settings.db_dir)
+        """List all enrolled active users and their stored template angles from SQLAlchemy."""
+        with self.db.session_scope() as session:
+            users = (
+                session.execute(
+                    select(User)
+                    .options(joinedload(User.embeddings))
+                    .where(User.is_active.is_(True))
+                    .order_by(User.display_name.asc())
+                )
+                .unique()
+                .scalars()
+                .all()
+            )
+            result: list[dict[str, Any]] = []
+            for u in users:
+                angles = sorted(e.angle for e in u.embeddings)
+                base_angles = [a for a in angles if a in REQUIRED_ANGLES]
+                adaptive_count = sum(1 for e in u.embeddings if e.is_adaptive)
+                result.append(
+                    {
+                        "id": u.id,
+                        "folder": u.folder_name,
+                        "name": u.display_name,
+                        "angles": angles,
+                        "base_angles": base_angles,
+                        "adaptive_count": adaptive_count,
+                        "template_count": len(u.embeddings),
+                        "complete": all(req in base_angles for req in REQUIRED_ANGLES),
+                    }
+                )
+            return result
+
+    def delete_user(self, raw_folder: str) -> tuple[dict[str, Any], int]:
+        """Remove an enrolled user and cascade-delete all their FaceEmbedding vectors."""
+        folder_name, err = validate_and_sanitize_name(raw_folder)
+        if err or not folder_name:
+            return {"ok": False, "error": err or "Invalid user identifier."}, 400
+
+        with self.db.session_scope() as session:
+            user = session.execute(
+                select(User).where(User.folder_name == folder_name)
+            ).scalar_one_or_none()
+            if user is None:
+                return {"ok": False, "error": "User not found."}, 404
+            display_name = user.display_name
+            session.delete(user)
+
+        self.pipeline.recognizer.remove_user(folder_name)
+        self.broadcaster.publish()
+        return {
+            "ok": True,
+            "folder": folder_name,
+            "name": display_name,
+            "message": f"Deleted user '{display_name}' and purged all stored biometric vectors.",
+        }, 200
 
     def get_health_payload(self) -> dict[str, Any]:
+        """Return readiness probe telemetry for orchestrators (Docker/K8s/systemd)."""
         db_ok = self.db.health_check()
         users = self.list_users()
         return {
@@ -748,6 +843,9 @@ class AccessControlService:
             "environment": self.settings.app_env,
             "device_node_id": self.settings.device_node_id,
             "device_location": self.settings.device_location,
+            "storage_mode": "zero-photo-embeddings-only",
+            "encryption_at_rest": self.cipher.enabled,
+            "admin_auth_enabled": bool(self.settings.admin_api_key),
             "database": {
                 "connected": db_ok,
                 "dialect": self.db.dialect_name,
@@ -805,6 +903,8 @@ class AccessControlService:
             "cooldown_active": cooldown_rem > 0,
             "adaptive_saved": dec.adaptive_saved,
             "adaptive_learning": self.settings.adaptive_learning,
+            "encryption_at_rest": self.cipher.enabled,
+            "admin_auth_required": bool(self.settings.admin_api_key),
             "detail": dec.detail,
             "boxes": [list(b) for b in dec.boxes],
             "fps": round(
@@ -831,9 +931,10 @@ class AccessControlService:
         return payload
 
     # ------------------------------------------------------------------
-    # Biometric Analysis & Hardened Enrollment Workflows
+    # Biometric Analysis & Zero-Photo Enrollment (RAM -> Vector -> DB)
     # ------------------------------------------------------------------
     def analyze_external_frame(self, frame: np.ndarray) -> dict[str, Any]:
+        """Run all 4 security gates in RAM on a WebRTC frame and immediately discard it."""
         h, w = frame.shape[:2]
         decision = self.pipeline.evaluate_frame(frame, log_if_granted=True)
         self.worker.set_decision(decision)
@@ -847,25 +948,21 @@ class AccessControlService:
         body["ok"] = True
         return body
 
-    def _safe_person_dir(self, folder_name: str) -> Path:
-        """Resolve `authorized_faces/<folder_name>` and verify it cannot escape db_dir."""
-        db_root = self.settings.db_dir.resolve()
-        target = (db_root / folder_name).resolve()
-        if target.parent != db_root:
-            raise ValueError("Invalid target directory.")
-        return target
-
     def enroll_single_angle(
         self,
         raw_name: str,
         angle: str,
         frame: np.ndarray,
         check_liveness: bool = True,
-        finalize: bool = False,
     ) -> tuple[dict[str, Any], int]:
+        """
+        Zero-photo single-angle enrollment: validates live frame in RAM,
+        extracts 512-D CLAHE ArcFace embedding, encrypts & persists vector to
+        SQLAlchemy, updates in-memory recognizer, and discards raw image bytes.
+        """
         folder_name, err = validate_and_sanitize_name(raw_name)
         if err or not folder_name:
-            return {"ok": False, "error": err or "Invalid name."}, 400
+            return {"ok": False, "error": err or "Invalid employee name."}, 400
 
         clean_angle = angle.strip().lower()
         if clean_angle not in REQUIRED_ANGLES:
@@ -877,48 +974,57 @@ class AccessControlService:
                 400,
             )
 
-        try:
-            person_dir = self._safe_person_dir(folder_name)
-        except ValueError:
-            return {"ok": False, "error": "Invalid employee name."}, 400
-
+        display_name = folder_to_display_name(folder_name)
         with self.pipeline.model_lock:
-            is_valid, msg, _ = validate_frame_for_registration(
+            is_valid, msg, det = validate_frame_for_registration(
                 frame,
                 check_liveness=check_liveness,
                 min_sharpness=self.settings.registration_min_sharpness,
                 min_face_size_px=self.settings.min_face_size_px,
             )
-            if not is_valid:
+            if not is_valid or det is None:
                 return {"ok": False, "error": msg, "angle": clean_angle}, 400
 
-            person_dir.mkdir(parents=True, exist_ok=True)
-            cv2.imwrite(str(person_dir / f"{clean_angle}.jpg"), frame)
+            embedding = extract_arcface_embedding(det.aligned_face_bgr)
+            luminance = compute_mean_luminance(det.aligned_face_bgr)
 
-            captured = [a for a in REQUIRED_ANGLES if (person_dir / f"{a}.jpg").exists()]
-            remaining = [a for a in REQUIRED_ANGLES if a not in captured]
-            complete = len(remaining) == 0
+        record = TemplateRecord(
+            folder=folder_name,
+            display_name=display_name,
+            angle=clean_angle,
+            template_key=f"{folder_name}/{clean_angle}",
+            embedding=embedding,
+            mean_luminance=luminance,
+            is_adaptive=False,
+        )
+        self._persist_single_template(record)
+        self.pipeline.recognizer.upsert_record(record)
 
-        self._sync_users_from_disk()
-        if complete or finalize:
-            self.pipeline.refresh_database()
-            self._sync_embeddings_to_db()
-            self.broadcaster.publish()
+        # Compute completion state strictly from SQLAlchemy records
+        user_angles = [
+            r.angle
+            for r in self.pipeline.recognizer.get_records_snapshot()
+            if r.folder == folder_name and r.angle in REQUIRED_ANGLES
+        ]
+        captured = [a for a in REQUIRED_ANGLES if a in user_angles]
+        remaining = [a for a in REQUIRED_ANGLES if a not in captured]
+        complete = len(remaining) == 0
 
-        display = folder_to_display_name(folder_name)
+        self.broadcaster.publish()
         return (
             {
                 "ok": True,
-                "name": display,
+                "name": display_name,
                 "folder": folder_name,
                 "angle": clean_angle,
                 "captured_angles": captured,
                 "remaining_angles": remaining,
                 "complete": complete,
+                "storage_mode": "zero-photo-embeddings-only",
                 "message": (
-                    f"Enrollment complete for '{display}' — CLAHE ArcFace gallery updated!"
+                    f"Enrollment complete for '{display_name}' — encrypted vectors stored (0 photos saved)."
                     if complete
-                    else f"Captured '{clean_angle}' angle ({len(captured)}/3). Next: {', '.join(remaining)}."
+                    else f"Stored '{clean_angle}' vector ({len(captured)}/3). Next: {', '.join(remaining)}."
                 ),
             },
             201 if complete else 200,
@@ -930,47 +1036,62 @@ class AccessControlService:
         angle_frames: dict[str, np.ndarray],
         check_liveness: bool = False,
     ) -> tuple[dict[str, Any], int]:
+        """
+        Zero-photo 3-pose enrollment: validates all 3 frames in RAM, extracts
+        512-D CLAHE ArcFace vectors, persists encrypted embeddings atomically to
+        SQLAlchemy, updates in-memory matcher, and discards all raw pixel buffers.
+        """
         folder_name, err = validate_and_sanitize_name(raw_name)
         if err or not folder_name:
-            return {"ok": False, "error": err or "Invalid name."}, 400
+            return {"ok": False, "error": err or "Invalid employee name."}, 400
 
-        try:
-            person_dir = self._safe_person_dir(folder_name)
-        except ValueError:
-            return {"ok": False, "error": "Invalid employee name."}, 400
+        display_name = folder_to_display_name(folder_name)
+        extracted_records: list[TemplateRecord] = []
 
         with self.pipeline.model_lock:
             for angle in REQUIRED_ANGLES:
                 img = angle_frames.get(angle)
                 if img is None:
                     return {"ok": False, "error": f"Missing '{angle}' image."}, 400
-                is_valid, msg, _ = validate_frame_for_registration(
+                is_valid, msg, det = validate_frame_for_registration(
                     img,
                     check_liveness=check_liveness,
                     min_sharpness=self.settings.registration_min_sharpness,
                     min_face_size_px=self.settings.min_face_size_px,
                 )
-                if not is_valid:
+                if not is_valid or det is None:
                     return {"ok": False, "error": f"'{angle}' photo rejected: {msg}"}, 400
 
-            person_dir.mkdir(parents=True, exist_ok=True)
-            for angle in REQUIRED_ANGLES:
-                cv2.imwrite(str(person_dir / f"{angle}.jpg"), angle_frames[angle])
+                embedding = extract_arcface_embedding(det.aligned_face_bgr)
+                luminance = compute_mean_luminance(det.aligned_face_bgr)
+                extracted_records.append(
+                    TemplateRecord(
+                        folder=folder_name,
+                        display_name=display_name,
+                        angle=angle,
+                        template_key=f"{folder_name}/{angle}",
+                        embedding=embedding,
+                        mean_luminance=luminance,
+                        is_adaptive=False,
+                    )
+                )
 
-        self._sync_users_from_disk()
-        self.pipeline.refresh_database()
-        self._sync_embeddings_to_db()
+        for rec in extracted_records:
+            self._persist_single_template(rec)
+            self.pipeline.recognizer.upsert_record(rec)
+
         self.broadcaster.publish()
-
-        display = folder_to_display_name(folder_name)
         return (
             {
                 "ok": True,
-                "name": display,
+                "name": display_name,
                 "folder": folder_name,
                 "captured_angles": list(REQUIRED_ANGLES),
                 "complete": True,
-                "message": f"Registered '{display}' (3 uploaded photos) and refreshed gallery.",
+                "storage_mode": "zero-photo-embeddings-only",
+                "message": (
+                    f"Enrolled '{display_name}' (3 vectors persisted to database; 0 images written to disk)."
+                ),
             },
             201,
         )

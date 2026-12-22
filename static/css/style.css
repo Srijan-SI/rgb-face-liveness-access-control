@@ -592,6 +592,33 @@ body {
   font-weight: 600;
 }
 
+.user-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.btn-delete-user {
+  border: 1px solid var(--rose-border);
+  background: transparent;
+  color: #fca5a5;
+  border-radius: 6px;
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-delete-user:hover {
+  background: var(--rose-soft);
+  color: #fff;
+}
+
+.btn-auth-unlocked {
+  border-color: var(--emerald-border) !important;
+  color: #6ee7b7 !important;
+}
+
 .tag-group {
   display: flex;
   flex-wrap: wrap;
@@ -783,6 +810,7 @@ tbody tr:hover {
 }
 
 input[type="text"],
+input[type="password"],
 input[type="file"] {
   width: 100%;
   background: var(--surface-deep);
@@ -794,7 +822,8 @@ input[type="file"] {
   outline: none;
 }
 
-input[type="text"]:focus {
+input[type="text"]:focus,
+input[type="password"]:focus {
   border-color: var(--accent);
 }
 

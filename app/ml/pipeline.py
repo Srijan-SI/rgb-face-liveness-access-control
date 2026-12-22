@@ -1,16 +1,28 @@
 """
-Unified real-time biometric inference & strict per-person cooldown orchestrator
-(`app/ml/pipeline.py`).
+Module Purpose:
+    Unified real-time biometric verification pipeline and strict per-person
+    15-second cooldown orchestrator (`BiometricPipeline` and
+    `AsyncInferenceWorker`).
 
-Executes all 4 security rules sequentially:
-  1. Single-Person Entry Only (RetinaFace)
-  2. RGB Liveness / Anti-Spoofing (MiniFASNet)
-  3. CLAHE-Normalized ArcFace Twin-Safe Recognition (<= 0.54, top-2 gap >= 0.10)
-  4. Per-Person 15-Second Cooldown Isolation + Adaptive Template Learning
+Invoked By:
+    `app/services/access_service.py` (background host webcam loop and WebRTC
+    `/api/analyze_frame` verification) and `tests/test_security_and_api.py`.
+
+Dependencies & Data Flow:
+    Executes the 4-stage security gate strictly in RAM:
+      1. RetinaFace single-person check (`app/ml/detector.py`)
+      2. MiniFASNet RGB anti-spoofing (`app/ml/liveness.py`)
+      3. Laplacian focus gate + CLAHE ArcFace twin-safe match (`app/ml/recognizer.py`)
+      4. Per-person 15s cooldown & zero-photo DB callbacks (`app/services/access_service.py`)
+
+Configurable Parameters:
+    `COOLDOWN_SEC`, `MIN_FACE_SHARPNESS`, `INFERENCE_WIDTH`, `INFERENCE_HEIGHT`,
+    `BOX_VERTICAL_PADDING_RATIO`, `BOX_HORIZONTAL_PADDING_RATIO`.
 """
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from dataclasses import dataclass, field
@@ -38,25 +50,26 @@ from app.ml.model_registry import preload_all_models
 from app.ml.recognizer import (
     FaceRecognizer,
     TemplateRecord,
-    clear_stale_caches,
     extract_arcface_embedding,
-    has_registered_faces,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _normalize_person_key(name: str) -> str:
+    """Normalize identity string so per-person cooldown keys are case- and space-invariant."""
     return " ".join(name.strip().lower().split())
 
 
 class PerPersonCooldownTracker:
     """
-    Thread-safe per-person cooldown gate (default 15.0 seconds).
+    Thread-safe per-person cooldown tracker (default 15.0 seconds).
 
-    Strictly keyed by each individual's normalized identity:
-      - Person A staying in view: suppresses duplicate logs/prints for 15s and
-        reports live remaining countdown seconds.
-      - Person B stepping in right after: evaluated and logged immediately with
-        zero delay (Person A's cooldown NEVER affects Person B).
+    Enforces strict identity isolation:
+      - If Person A stays in front of the camera, duplicate audit rows and
+        terminal logs are suppressed for 15s while returning live countdown seconds.
+      - If Person B steps in front of the camera immediately after, Person B is
+        evaluated and logged with zero delay.
     """
 
     def __init__(self, cooldown_sec: float = 15.0) -> None:
@@ -69,6 +82,7 @@ class PerPersonCooldownTracker:
         return self._cooldown_sec
 
     def remaining(self, name: str, now: float | None = None) -> float:
+        """Return remaining cooldown seconds (`0.0` when expired or unseen) for `name`."""
         current_time = time.monotonic() if now is None else now
         key = _normalize_person_key(name)
         with self._lock:
@@ -80,9 +94,7 @@ class PerPersonCooldownTracker:
     def check_and_record(
         self, name: str, now: float | None = None
     ) -> tuple[bool, float, float]:
-        """
-        Return `(should_log, cooldown_remaining_sec, cooldown_expires_at)`.
-        """
+        """Return `(should_log, cooldown_remaining_sec, cooldown_expires_at)` for `name`."""
         current_time = time.monotonic() if now is None else now
         key = _normalize_person_key(name)
         with self._lock:
@@ -100,7 +112,7 @@ class PerPersonCooldownTracker:
 
 @dataclass
 class AccessDecision:
-    """Structured biometric verdict shared by HUD rendering, SSE, and REST APIs."""
+    """Complete biometric verdict consumed by HUD overlays, SSE streams, and REST APIs."""
 
     status_text: str
     state: str                       # "granted" | "denied" | "warning" | "idle"
@@ -122,8 +134,8 @@ class AccessDecision:
 
 class BiometricPipeline:
     """
-    Thread-safe ML pipeline orchestrator cleanly decoupled from Flask routes
-    and SQLAlchemy internals via explicit callbacks.
+    Thread-safe zero-photo biometric orchestrator decoupled from Flask HTTP
+    routing and SQLAlchemy session internals via explicit persistence callbacks.
     """
 
     def __init__(
@@ -146,30 +158,19 @@ class BiometricPipeline:
     def models_loaded(self) -> bool:
         return self._models_loaded
 
-    def preload_models(self) -> int:
-        """Pre-load RetinaFace, MiniFASNet, ArcFace, warm up graphs, and index gallery."""
-        print("Pre-loading open-source biometric models (first run fetches weights)...")
+    def preload_models(self) -> None:
+        """Pre-load RetinaFace, MiniFASNet, and ArcFace graphs prior to serving."""
+        print("Pre-loading pre-trained open-source biometric models...")
         t0 = time.monotonic()
         with self.model_lock:
             preload_all_models()
-            count = self.recognizer.ensure_index_ready(force_rebuild=False)
             self._models_loaded = True
-        print(
-            f"Biometric models ready in {time.monotonic() - t0:.1f}s "
-            f"({count} indexed face template(s)).\n"
-        )
-        return count
-
-    def refresh_database(self) -> int:
-        """Clear stale cache files and rebuild the CLAHE ArcFace template index."""
-        with self.model_lock:
-            clear_stale_caches(self.settings.db_dir)
-            return self.recognizer.ensure_index_ready(force_rebuild=True)
+        print(f"Biometric models initialized in {time.monotonic() - t0:.1f}s.\n")
 
     def evaluate_frame(
         self, frame: np.ndarray, log_if_granted: bool = True
     ) -> AccessDecision:
-        """Run Rules 1 -> 2 -> Sharpness -> 3 -> 4 sequentially on one RGB frame."""
+        """Execute all 4 biometric security gates strictly in RAM on a single BGR frame."""
         with self.model_lock:
             infer_frame, detections = detect_faces(
                 frame,
@@ -183,25 +184,25 @@ class BiometricPipeline:
             )
 
             if not detections:
-                if not has_registered_faces(self.settings.db_dir):
+                if not self.recognizer.has_templates():
                     return AccessDecision(
                         status_text=MSG_NO_USERS,
                         state="warning",
                         color_bgr=COLOR_AMBER,
                         liveness_verdict="PENDING",
-                        detail="Enroll an employee using the Guided 3-Angle Enrollment panel",
+                        detail="Enroll an authorized user via the protected Admin Enrollment modal",
                     )
                 return AccessDecision(
                     status_text=MSG_NO_FACE,
                     state="idle",
                     color_bgr=COLOR_SLATE,
                     liveness_verdict="PENDING",
-                    detail="Waiting for a single face in view",
+                    detail="Waiting for a single subject in view",
                 )
 
             boxes = [d.box for d in detections]
 
-            # Rule 1: Single-Person Entry Only (RetinaFace)
+            # Security Gate 1: Strict Single-Person Enforcement (RetinaFace)
             if len(detections) > 1:
                 return AccessDecision(
                     status_text=MSG_MULTIPLE_PEOPLE,
@@ -213,7 +214,7 @@ class BiometricPipeline:
                     boxes=boxes,
                 )
 
-            # Rule 2: RGB Liveness / Anti-Spoofing (MiniFASNet)
+            # Security Gate 2: Passive RGB Liveness Verification (MiniFASNet)
             det = detections[0]
             liveness = evaluate_liveness(det)
             if not liveness.is_real:
@@ -225,13 +226,13 @@ class BiometricPipeline:
                     liveness_verdict=liveness.verdict,
                     antispoof_score=liveness.score,
                     detail=(
-                        f"MiniFASNet liveness failed (confidence={liveness.score:.2f}) "
-                        "— matching skipped"
+                        f"MiniFASNet liveness rejected (confidence={liveness.score:.2f}) "
+                        "— recognition bypassed"
                     ),
                     boxes=boxes,
                 )
 
-            if not has_registered_faces(self.settings.db_dir):
+            if not self.recognizer.has_templates():
                 return AccessDecision(
                     status_text=MSG_NO_USERS,
                     state="warning",
@@ -239,11 +240,11 @@ class BiometricPipeline:
                     granted=False,
                     liveness_verdict=liveness.verdict,
                     antispoof_score=liveness.score,
-                    detail=f"Live ({liveness.score:.2f}) | Enroll an authorized user to enable unlocking",
+                    detail=f"Live ({liveness.score:.2f}) | No enrolled embeddings in database",
                     boxes=boxes,
                 )
 
-            # Focus / Sharpness Gate
+            # Focus Gate: Skip motion-blurred transition frames to prevent false rejections
             if self.settings.min_sharpness > 0:
                 ix, iy, iw, ih = det.infer_box
                 crop = infer_frame[iy : iy + ih, ix : ix + iw]
@@ -263,18 +264,16 @@ class BiometricPipeline:
                         boxes=boxes,
                     )
 
-            # Rule 3: CLAHE-Normalized ArcFace Twin-Safe Recognition
-            self.recognizer.ensure_index_ready(force_rebuild=False)
+            # Security Gate 3: LAB-CLAHE + ArcFace Twin-Safe Recognition
             query_embedding = extract_arcface_embedding(det.aligned_face_bgr)
             match = self.recognizer.match_embedding(query_embedding)
 
             if match.is_match and match.matched_name and match.best_distance is not None:
                 adaptive_saved = False
                 if match.matched_folder:
-                    learned = self.recognizer.maybe_learn_adaptive_template(
+                    learned = self.recognizer.maybe_create_adaptive_template(
                         folder=match.matched_folder,
                         display_name=match.matched_name,
-                        full_frame=frame,
                         aligned_face_bgr=det.aligned_face_bgr,
                         embedding=query_embedding,
                         liveness_score=liveness.score,
@@ -282,14 +281,17 @@ class BiometricPipeline:
                     )
                     if learned is not None:
                         adaptive_saved = True
-                        _, rec = learned
                         if self._on_adaptive_template is not None:
                             try:
-                                self._on_adaptive_template(rec)
-                            except Exception:
-                                pass
+                                self._on_adaptive_template(learned)
+                            except Exception as exc:
+                                logger.warning(
+                                    "Adaptive template persistence failed for %s: %s",
+                                    match.matched_folder,
+                                    exc,
+                                )
 
-                # Rule 4: Per-Person 15-Second Cooldown Audit Persistence
+                # Security Gate 4: Per-Person 15-Second Cooldown & DB Audit Persistence
                 cooldown_rem = 0.0
                 cooldown_exp: float | None = None
                 if log_if_granted:
@@ -313,7 +315,7 @@ class BiometricPipeline:
                     if cooldown_rem > 0:
                         cooldown_exp = time.monotonic() + cooldown_rem
 
-                extra = " | Adaptive template learned" if adaptive_saved else ""
+                extra = " | Adaptive vector stored" if adaptive_saved else ""
                 return AccessDecision(
                     status_text=f"ACCESS GRANTED - Welcome {match.matched_name}",
                     state="granted",
@@ -349,7 +351,7 @@ class BiometricPipeline:
 
 
 class AsyncInferenceWorker:
-    """Restartable background daemon thread executing `BiometricPipeline`."""
+    """Restartable background worker decoupling neural inference from 30+ FPS streaming."""
 
     def __init__(
         self,
@@ -376,6 +378,7 @@ class AsyncInferenceWorker:
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
+        """Launch or restart the background inference daemon thread."""
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return
@@ -389,6 +392,7 @@ class AsyncInferenceWorker:
             self._thread.start()
 
     def stop(self) -> None:
+        """Stop the background worker cleanly and discard any pending frame from RAM."""
         self._stop_event.set()
         self._frame_ready.set()
         thread = self._thread
@@ -399,6 +403,7 @@ class AsyncInferenceWorker:
             self._busy = False
 
     def submit(self, frame: np.ndarray) -> bool:
+        """Queue a single frame copy when idle; drop immediately if busy to avoid latency buildup."""
         with self._lock:
             if self._busy or self._stop_event.is_set():
                 return False
@@ -416,10 +421,11 @@ class AsyncInferenceWorker:
         if self._on_update is not None:
             try:
                 self._on_update(decision)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Inference observer callback failed: %s", exc)
 
     def set_decision(self, decision: AccessDecision) -> None:
+        """Publish an external state decision (WebRTC, motion standby, camera power toggle)."""
         with self._lock:
             self._latest_decision = decision
         self._notify(decision)

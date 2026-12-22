@@ -1,7 +1,25 @@
 """
-ArcFace 512-D embedding extraction with LAB-CLAHE lighting normalization,
-strict twin-safe cosine separation (<= 0.54 + top-2 margin >= 0.10), Adaptive
-Template Learning (cap 5/user), and hardened username input validation.
+Module Purpose:
+    Zero-photo ArcFace 512-D biometric embedding extraction, LAB-CLAHE
+    illumination normalization, strict twin-safe cosine matching (<= 0.54 with
+    top-2 distinct-person separation >= 0.10), in-memory Adaptive Template
+    Learning (capped at 5 vectors per user), and strict username input validation.
+
+Invoked By:
+    `app/ml/pipeline.py` (real-time inference), `app/services/access_service.py`
+    (zero-photo enrollment and DB hydration), and `app/api/users.py`.
+
+Dependencies & Data Flow:
+    Processes aligned BGR crops strictly in RAM -> applies LAB-CLAHE on
+    luminance channel -> computes unit-length 512-D ArcFace vector -> matches
+    against in-memory `TemplateRecord` vectors hydrated from SQLAlchemy
+    (`FaceEmbedding`). Raw facial images are never written to disk.
+
+Configurable Parameters:
+    `ARC_COSINE_THRESHOLD`, `TOP2_MARGIN_THRESHOLD`, `MIN_FACE_SIZE_PX`,
+    `REGISTRATION_MIN_SHARPNESS`, `ADAPTIVE_LEARNING_ENABLED`,
+    `ADAPTIVE_MAX_TEMPLATES`, `ADAPTIVE_MIN_LIVENESS`, `ADAPTIVE_MAX_COSINE`,
+    `ADAPTIVE_MIN_LIGHTING_DELTA`, `ADAPTIVE_COOLDOWN_SEC`.
 """
 
 from __future__ import annotations
@@ -10,8 +28,6 @@ import re
 import threading
 import time
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any
 
 import cv2
 import numpy as np
@@ -20,23 +36,21 @@ from deepface import DeepFace
 from app.config import (
     CLAHE_CLIP_LIMIT,
     CLAHE_TILE_GRID_SIZE,
-    IMAGE_EXTENSIONS,
-    INDEX_FILENAME,
     MODEL_NAME,
-    REQUIRED_ANGLES,
     Settings,
 )
-from app.ml.detector import Box, compute_sharpness, detect_faces
+from app.ml.detector import Box, FaceDetection, compute_sharpness, detect_faces
 
-# Strictly allow human name characters only (blocks path traversal, SQLi, XSS)
+# Allow strictly benign human identifier characters; explicitly reject path traversal,
+# SQL injection metacharacters, HTML/XSS brackets, and control bytes.
 _VALID_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _-]{0,62}$")
 _FORBIDDEN_SUBSTRINGS = ("..", "/", "\\", "<", ">", ";", "--", "/*", "*/", "'", '"', "\x00")
 
 
 def validate_and_sanitize_name(raw_name: str) -> tuple[str | None, str | None]:
     """
-    Strictly validate an employee name against path traversal, SQL injection,
-    and XSS payloads, returning `(safe_folder_name, error_message)`.
+    Validate and normalize an employee name into a canonical identifier.
+    Returns `(canonical_key, error_message)` and rejects adversarial payloads.
     """
     if not isinstance(raw_name, str):
         return None, "Employee name must be a string."
@@ -60,19 +74,14 @@ def validate_and_sanitize_name(raw_name: str) -> tuple[str | None, str | None]:
             "Invalid employee name format. Use letters, numbers, spaces, hyphens, or underscores only.",
         )
 
-    folder_name = re.sub(r"\s+", "_", cleaned).strip("_-")
-    if not folder_name:
+    canonical = re.sub(r"\s+", "_", cleaned).strip("_-")
+    if not canonical:
         return None, "Employee name must contain letters or numbers."
-    return folder_name, None
-
-
-def sanitize_person_name(raw_name: str) -> str:
-    """Return safe folder name or empty string when invalid."""
-    safe, _ = validate_and_sanitize_name(raw_name)
-    return safe or ""
+    return canonical, None
 
 
 def folder_to_display_name(folder_name: str) -> str:
+    """Convert canonical underscore key (`Jane_Doe`) back to display name (`Jane Doe`)."""
     return folder_name.replace("_", " ").strip()
 
 
@@ -81,7 +90,11 @@ def apply_clahe_luminance(
     clip_limit: float = CLAHE_CLIP_LIMIT,
     tile_grid_size: tuple[int, int] = CLAHE_TILE_GRID_SIZE,
 ) -> np.ndarray:
-    """Apply CLAHE strictly on the CIE LAB luminance channel to normalize lighting."""
+    """
+    Apply Contrast Limited Adaptive Histogram Equalization exclusively to the
+    CIE LAB luminance (`L`) channel, equalizing shadows and room lighting shifts
+    without distorting skin chrominance (`A`, `B`).
+    """
     if bgr_image is None or bgr_image.size == 0:
         return bgr_image
     lab = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2LAB)
@@ -93,6 +106,7 @@ def apply_clahe_luminance(
 
 
 def compute_mean_luminance(bgr_image: np.ndarray) -> float:
+    """Compute mean CIE LAB luminance (0..255) for lighting-delta gating."""
     if bgr_image is None or bgr_image.size == 0:
         return 0.0
     lab = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2LAB)
@@ -100,7 +114,7 @@ def compute_mean_luminance(bgr_image: np.ndarray) -> float:
 
 
 def extract_arcface_embedding(aligned_face_bgr: np.ndarray) -> np.ndarray:
-    """Apply LAB-CLAHE normalization and extract a unit-length 512-D ArcFace vector."""
+    """Normalize aligned face illumination with LAB-CLAHE and extract a unit 512-D ArcFace vector."""
     normalized_bgr = apply_clahe_luminance(aligned_face_bgr)
     reps = DeepFace.represent(
         img_path=normalized_bgr,
@@ -117,6 +131,7 @@ def extract_arcface_embedding(aligned_face_bgr: np.ndarray) -> np.ndarray:
 
 
 def cosine_distance(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
+    """Compute cosine distance (`1 - cosine_similarity`) bounded to `[0.0, 2.0]`."""
     denom = float(np.linalg.norm(vec_a) * np.linalg.norm(vec_b))
     if denom <= 1e-12:
         return 1.0
@@ -125,64 +140,10 @@ def cosine_distance(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
 
 
 def cosine_to_similarity_pct(distance: float | None) -> float | None:
+    """Map ArcFace cosine distance to an operator-facing 0.0-100.0% similarity metric."""
     if distance is None:
         return None
     return round(max(0.0, min(100.0, (1.0 - float(distance)) * 100.0)), 1)
-
-
-def has_registered_faces(db_dir: Path) -> bool:
-    if not db_dir.exists():
-        return False
-    for path in db_dir.rglob("*"):
-        if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS:
-            return True
-    return False
-
-
-def clear_stale_caches(db_dir: Path) -> int:
-    removed = 0
-    if not db_dir.exists():
-        return removed
-    for pattern in ("*.npz", "*.pkl"):
-        for cache_file in db_dir.glob(pattern):
-            cache_file.unlink(missing_ok=True)
-            removed += 1
-    return removed
-
-
-def list_registered_users(db_dir: Path) -> list[dict[str, Any]]:
-    if not db_dir.exists():
-        return []
-
-    users: list[dict[str, Any]] = []
-    for entry in sorted(db_dir.iterdir(), key=lambda p: p.name.lower()):
-        if not entry.is_dir() or entry.name.startswith("."):
-            continue
-        images = sorted(
-            [
-                f
-                for f in entry.iterdir()
-                if f.is_file() and f.suffix.lower() in IMAGE_EXTENSIONS
-            ],
-            key=lambda p: p.name.lower(),
-        )
-        if not images:
-            continue
-        stems = [img.stem.lower() for img in images]
-        base_angles = [s for s in stems if s in REQUIRED_ANGLES]
-        adaptive_count = sum(1 for s in stems if s.startswith("adaptive_"))
-        users.append(
-            {
-                "folder": entry.name,
-                "name": folder_to_display_name(entry.name),
-                "angles": stems,
-                "base_angles": base_angles,
-                "adaptive_count": adaptive_count,
-                "image_count": len(images),
-                "complete": all(req in stems for req in REQUIRED_ANGLES),
-            }
-        )
-    return users
 
 
 def validate_frame_for_registration(
@@ -190,11 +151,15 @@ def validate_frame_for_registration(
     check_liveness: bool = True,
     min_sharpness: float = 40.0,
     min_face_size_px: int = 75,
-) -> tuple[bool, str, Box | None]:
-    """Validate that an enrollment frame has 1 clear, well-sized, live face."""
+) -> tuple[bool, str, FaceDetection | None]:
+    """
+    Validate an enrollment frame strictly in RAM (single face, optional
+    MiniFASNet liveness, minimum face geometry, and Laplacian sharpness) and
+    return the aligned `FaceDetection` for immediate embedding extraction.
+    """
     infer_frame, detections = detect_faces(frame, anti_spoofing=check_liveness)
     if not detections:
-        return False, "No face detected. Center your face in good lighting.", None
+        return False, "No face detected. Center your face in uniform lighting.", None
     if len(detections) > 1:
         return (
             False,
@@ -206,16 +171,16 @@ def validate_frame_for_registration(
     if check_liveness and det.is_real is not True:
         return (
             False,
-            "SPOOF DETECTED - Enrollment requires a live person (no photos or screens).",
-            det.box,
+            "SPOOF DETECTED - Enrollment requires a live subject (no photos or screens).",
+            None,
         )
 
     ix, iy, iw, ih = det.infer_box
     if iw < min_face_size_px or ih < min_face_size_px:
         return (
             False,
-            "Face is too far away. Move slightly closer to the camera.",
-            det.box,
+            "Face bounding box is below minimum resolution. Move closer to the camera.",
+            None,
         )
 
     face_crop = infer_frame[iy : iy + ih, ix : ix + iw]
@@ -223,24 +188,30 @@ def validate_frame_for_registration(
     if min_sharpness > 0 and sharpness < min_sharpness:
         return (
             False,
-            f"Image too blurry (sharpness {sharpness:.1f}). Hold still and retry.",
-            det.box,
+            f"Frame sharpness below threshold ({sharpness:.1f} < {min_sharpness:.1f}). Hold still and retry.",
+            None,
         )
 
-    return True, "Clear live face verified!", det.box
+    return True, "Live facial geometry verified.", det
 
 
 @dataclass(slots=True)
 class TemplateRecord:
+    """In-memory biometric template vector hydrated strictly from SQLAlchemy."""
+
     folder: str
     display_name: str
-    rel_path: str
+    angle: str
+    template_key: str
     embedding: np.ndarray
     mean_luminance: float
+    is_adaptive: bool = False
 
 
 @dataclass(slots=True)
 class MatchResult:
+    """Result of twin-safe cosine comparison against all enrolled templates."""
+
     is_match: bool
     matched_name: str | None = None
     matched_folder: str | None = None
@@ -254,152 +225,46 @@ class MatchResult:
 
 class FaceRecognizer:
     """
-    Maintains the CLAHE-normalized ArcFace template gallery, enforces strict
-    twin-safe matching (`<= 0.54` + top-2 distinct-person gap `>= 0.10`), and
-    performs capped Adaptive Template Learning (up to 5 templates per user).
+    Zero-photo in-memory gallery matcher hydrated from SQLAlchemy (`FaceEmbedding`).
+    Enforces best-template cosine <= 0.54 AND top-2 distinct-person gap >= 0.10,
+    and generates capped adaptive vector templates strictly in RAM (never writing images).
     """
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._records: list[TemplateRecord] = []
-        self._fingerprint: str = ""
         self._last_adaptive_save: dict[str, float] = {}
         self._lock = threading.Lock()
 
-    @property
-    def db_dir(self) -> Path:
-        return self._settings.db_dir
+    def load_records(self, records: list[TemplateRecord]) -> int:
+        """Replace the in-memory embedding gallery from database-hydrated records."""
+        with self._lock:
+            self._records = list(records)
+            return len(self._records)
 
-    @property
-    def index_path(self) -> Path:
-        return self._settings.db_dir / INDEX_FILENAME
+    def upsert_record(self, record: TemplateRecord) -> None:
+        """Insert or update a single template vector in memory atomically."""
+        with self._lock:
+            self._records = [
+                r for r in self._records if r.template_key != record.template_key
+            ]
+            self._records.append(record)
+
+    def remove_user(self, folder_name: str) -> int:
+        """Evict all in-memory templates belonging to `folder_name`."""
+        with self._lock:
+            before = len(self._records)
+            self._records = [r for r in self._records if r.folder != folder_name]
+            self._last_adaptive_save.pop(folder_name, None)
+            return before - len(self._records)
+
+    def has_templates(self) -> bool:
+        with self._lock:
+            return len(self._records) > 0
 
     def get_records_snapshot(self) -> list[TemplateRecord]:
         with self._lock:
             return list(self._records)
-
-    def _scan_gallery_files(self) -> list[tuple[str, str, Path, str]]:
-        db_dir = self._settings.db_dir
-        if not db_dir.exists():
-            return []
-        entries: list[tuple[str, str, Path, str]] = []
-        for path in sorted(db_dir.rglob("*")):
-            if not path.is_file() or path.suffix.lower() not in IMAGE_EXTENSIONS:
-                continue
-            rel = path.relative_to(db_dir)
-            folder = rel.parts[0] if len(rel.parts) >= 2 else path.stem
-            if folder.startswith("."):
-                continue
-            entries.append((folder, folder_to_display_name(folder), path, rel.as_posix()))
-        return entries
-
-    def _compute_fingerprint(
-        self, files: list[tuple[str, str, Path, str]]
-    ) -> str:
-        parts: list[str] = []
-        for _, _, path, rel_path in files:
-            try:
-                st = path.stat()
-                parts.append(f"{rel_path}:{st.st_mtime_ns}:{st.st_size}")
-            except OSError:
-                continue
-        return "|".join(parts)
-
-    def _save_index_to_disk(
-        self, records: list[TemplateRecord], fingerprint: str
-    ) -> None:
-        if not records:
-            self.index_path.unlink(missing_ok=True)
-            return
-        self._settings.db_dir.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(
-            self.index_path,
-            fingerprint=np.array(fingerprint),
-            folders=np.array([r.folder for r in records]),
-            display_names=np.array([r.display_name for r in records]),
-            rel_paths=np.array([r.rel_path for r in records]),
-            embeddings=np.stack([r.embedding for r in records], axis=0),
-            luminances=np.array([r.mean_luminance for r in records], dtype=np.float32),
-        )
-
-    def _try_load_index_from_disk(
-        self, expected_fingerprint: str
-    ) -> list[TemplateRecord] | None:
-        if not self.index_path.exists():
-            return None
-        try:
-            data = np.load(self.index_path, allow_pickle=False)
-            if str(data["fingerprint"].item()) != expected_fingerprint:
-                return None
-            return [
-                TemplateRecord(
-                    folder=str(f),
-                    display_name=str(dn),
-                    rel_path=str(rp),
-                    embedding=np.asarray(emb, dtype=np.float32),
-                    mean_luminance=float(lum),
-                )
-                for f, dn, rp, emb, lum in zip(
-                    data["folders"].tolist(),
-                    data["display_names"].tolist(),
-                    data["rel_paths"].tolist(),
-                    data["embeddings"],
-                    data["luminances"].tolist(),
-                )
-            ]
-        except Exception:
-            return None
-
-    def ensure_index_ready(self, force_rebuild: bool = False) -> int:
-        files = self._scan_gallery_files()
-        fingerprint = self._compute_fingerprint(files)
-
-        with self._lock:
-            if not force_rebuild and fingerprint == self._fingerprint and self._records:
-                return len(self._records)
-
-        if not files:
-            with self._lock:
-                self._records = []
-                self._fingerprint = ""
-            self.index_path.unlink(missing_ok=True)
-            return 0
-
-        if not force_rebuild:
-            cached = self._try_load_index_from_disk(fingerprint)
-            if cached is not None:
-                with self._lock:
-                    self._records = cached
-                    self._fingerprint = fingerprint
-                return len(cached)
-
-        rebuilt: list[TemplateRecord] = []
-        for folder, display_name, path, rel_path in files:
-            img = cv2.imread(str(path))
-            if img is None:
-                continue
-            _, dets = detect_faces(img, anti_spoofing=False)
-            aligned = dets[0].aligned_face_bgr if dets else img
-            try:
-                emb = extract_arcface_embedding(aligned)
-                lum = compute_mean_luminance(aligned)
-                rebuilt.append(
-                    TemplateRecord(
-                        folder=folder,
-                        display_name=display_name,
-                        rel_path=rel_path,
-                        embedding=emb,
-                        mean_luminance=lum,
-                    )
-                )
-            except Exception:
-                continue
-
-        self._save_index_to_disk(rebuilt, fingerprint)
-        with self._lock:
-            self._records = rebuilt
-            self._fingerprint = fingerprint
-        return len(rebuilt)
 
     def match_embedding(
         self,
@@ -407,6 +272,15 @@ class FaceRecognizer:
         strict_threshold: float | None = None,
         top2_margin: float | None = None,
     ) -> MatchResult:
+        """
+        Compare a CLAHE-normalized query vector against all stored templates.
+
+        Security boundary:
+          1. Top-1 person's best template distance must satisfy `<= 0.54`.
+          2. When >= 2 distinct people are enrolled, the second closest person
+             must be separated by at least `>= 0.10` cosine distance to prevent
+             false acceptance between identical twins or close lookalikes.
+        """
         threshold = (
             self._settings.strict_threshold
             if strict_threshold is None
@@ -420,7 +294,7 @@ class FaceRecognizer:
             records = list(self._records)
 
         if not records:
-            return MatchResult(is_match=False, detail="No registered templates indexed")
+            return MatchResult(is_match=False, detail="No biometric templates enrolled")
 
         best_by_person: dict[str, tuple[str, float]] = {}
         for rec in records:
@@ -450,7 +324,7 @@ class FaceRecognizer:
                 second_name=top2_name,
                 second_distance=top2_dist,
                 margin=margin,
-                detail=f"Best cosine {top1_dist:.4f} > threshold {threshold:.2f}",
+                detail=f"Best cosine {top1_dist:.4f} exceeds threshold {threshold:.2f}",
             )
 
         if top2_dist is not None and margin is not None and margin < margin_req:
@@ -485,20 +359,22 @@ class FaceRecognizer:
             detail=detail,
         )
 
-    def maybe_learn_adaptive_template(
+    def maybe_create_adaptive_template(
         self,
         folder: str,
         display_name: str,
-        full_frame: np.ndarray,
         aligned_face_bgr: np.ndarray,
         embedding: np.ndarray,
         liveness_score: float,
         cosine_dist: float,
         now: float | None = None,
-    ) -> tuple[Path, TemplateRecord] | None:
+    ) -> TemplateRecord | None:
         """
-        Save up to 2 adaptive lighting snapshots (total cap 5 templates/user)
-        when liveness >= 0.95, cosine <= 0.38, and illumination shifted noticeably.
+        Zero-Photo Adaptive Template Learning (capped at 5 templates/user):
+        When an authorized subject passes with liveness >= 0.95 and cosine <= 0.38
+        under a measurably different ambient luminance (>= 12.0 LAB delta), create
+        an in-memory `TemplateRecord` (`adaptive_1` / `adaptive_2`) for database
+        persistence without writing any image file to disk.
         """
         if not self._settings.adaptive_learning:
             return None
@@ -526,34 +402,39 @@ class FaceRecognizer:
                 if min_lum_delta < self._settings.adaptive_min_lighting_delta:
                     return None
 
-            person_dir = self._settings.db_dir / folder
-            person_dir.mkdir(parents=True, exist_ok=True)
-            existing_imgs = [
-                f
-                for f in person_dir.iterdir()
-                if f.is_file() and f.suffix.lower() in IMAGE_EXTENSIONS
-            ]
-            if len(existing_imgs) >= self._settings.adaptive_max_templates:
-                return None
-
+            used_angles = {r.angle for r in user_records}
             slot = 1
-            while (person_dir / f"adaptive_{slot}.jpg").exists():
+            while f"adaptive_{slot}" in used_angles:
                 slot += 1
-            out_path = person_dir / f"adaptive_{slot}.jpg"
-            if not cv2.imwrite(str(out_path), full_frame):
-                return None
+            angle = f"adaptive_{slot}"
+            template_key = f"{folder}/{angle}"
 
-            rel_path = out_path.relative_to(self._settings.db_dir).as_posix()
             rec = TemplateRecord(
                 folder=folder,
                 display_name=display_name,
-                rel_path=rel_path,
+                angle=angle,
+                template_key=template_key,
                 embedding=embedding.astype(np.float32),
                 mean_luminance=new_lum,
+                is_adaptive=True,
             )
             self._records.append(rec)
             self._last_adaptive_save[folder] = ts
-            files = self._scan_gallery_files()
-            self._fingerprint = self._compute_fingerprint(files)
-            self._save_index_to_disk(self._records, self._fingerprint)
-            return out_path, rec
+            return rec
+
+
+# Re-export Box type for downstream static typing convenience
+__all__ = [
+    "Box",
+    "FaceRecognizer",
+    "MatchResult",
+    "TemplateRecord",
+    "apply_clahe_luminance",
+    "compute_mean_luminance",
+    "cosine_distance",
+    "cosine_to_similarity_pct",
+    "extract_arcface_embedding",
+    "folder_to_display_name",
+    "validate_and_sanitize_name",
+    "validate_frame_for_registration",
+]

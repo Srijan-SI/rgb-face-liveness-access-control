@@ -1,60 +1,23 @@
 # RGB Face Liveness & Biometric Office Access Control
 
-A production-grade, real-time RGB webcam biometric access control platform built with **pre-trained open-source Python AI libraries** (`deepface`, `opencv-python`, `flask`, `tf-keras`, `pandas`, `SQLAlchemy`, `gunicorn`)—architected to scale cleanly from zero-config local SQLite development to multi-user **PostgreSQL** and distributed **IoT/Edge** deployments.
+An enterprise-grade, zero-photo RGB biometric access control platform built with pre-trained open-source computer vision models (`RetinaFace`, `MiniFASNet`, `ArcFace`) and a modular Flask / SQLAlchemy / Gunicorn backend. Designed for deterministic operation across local SQLite evaluation, centralized multi-user **PostgreSQL**, and containerized **IoT/Edge** deployments.
 
 ---
 
-## One-Line Quick Start (macOS / Linux — Zero Gatekeeper Prompts)
+## Key Capabilities
 
-```bash
-git clone https://github.com/Srijan-SI/rgb-face-liveness-access-control.git && cd rgb-face-liveness-access-control && bash scripts/run.sh
-```
-
-> **Windows:** Clone the repository and run `scripts\run.bat`.
-
-`scripts/run.sh` automatically copies `.env.example` → `.env` (if missing), creates `venv/`, installs `requirements.txt`, launches the server on **`0.0.0.0:5001`**, and opens **http://127.0.0.1:5001**.
-
----
-
-## Production Architecture
-
-```mermaid
-flowchart LR
-    subgraph Clients["Cross-Device Clients (Mac, Windows, iPhone, iPad, Android)"]
-        UI["Executive Web Dashboard<br/>EventSource (/api/stream) + WebRTC"]
-        HOST["Host Server Webcam<br/>/video_feed (30+ FPS MJPEG)"]
-    end
-
-    subgraph API["app/api/ (Flask Blueprints)"]
-        R["routes.py<br/>/ & /api/health"]
-        S["stream.py<br/>/video_feed, /api/stream (SSE)<br/>/api/camera/toggle, /api/analyze_frame"]
-        U["users.py<br/>/api/users, /api/register<br/>/api/register_frame, /api/logs/download"]
-    end
-
-    subgraph SVC["app/services/access_service.py"]
-        AS["AccessControlService<br/>HostCameraStreamManager + TelemetryBroadcaster"]
-    end
-
-    subgraph ML["app/ml/ (Biometric Pipeline)"]
-        M["MotionWakeDetector<br/>cv2.absdiff (~70% Idle CPU Saved)"]
-        D["detector.py<br/>RetinaFace + EMA/Template Tracking"]
-        L["liveness.py<br/>MiniFASNet RGB Anti-Spoofing"]
-        REC["recognizer.py<br/>LAB-CLAHE + ArcFace (<=0.54, gap>=0.10)<br/>Adaptive Learning (cap 5/user)"]
-        P["pipeline.py<br/>15s Per-Person Cooldown Orchestrator"]
-    end
-
-    subgraph DB["app/db/ (SQLAlchemy 2.x ORM)"]
-        ORM["User | FaceEmbedding | AccessLog | DeviceNode<br/>SQLite (local) <-> PostgreSQL (DATABASE_URL)"]
-        CSV["access_log.csv Audit Mirror"]
-    end
-
-    UI <--> API
-    HOST --> S
-    API --> AS
-    AS --> M --> D --> L --> REC --> P
-    P --> ORM
-    P --> CSV
-```
+- **Zero-Photo Privacy Architecture:** Raw enrollment and live frames are processed strictly in volatile memory (RAM) and discarded immediately after 512-D ArcFace vector extraction. No `.jpg` or `.png` facial images are ever written to disk.
+- **Encryption at Rest (Optional):** Stored 512-D vectors in `face_embeddings` support authenticated Fernet symmetric encryption (`AES-128-CBC + HMAC-SHA256`) via `EMBEDDING_ENCRYPTION_KEY`.
+- **Administrative API Authorization:** Privileged operations (`POST /api/register`, `POST /api/register_frame`, `DELETE /api/users/<folder>`, `GET /api/logs/export`) enforce constant-time `ADMIN_API_KEY` verification via `X-Admin-Key` / `Authorization: Bearer` headers.
+- **Four-Stage Biometric Security Pipeline:**
+  1. **Single-Person Enforcement (`RetinaFace`):** Immediately rejects frames containing more than one face (`MULTIPLE PEOPLE DETECTED - ONE PERSON AT A TIME`).
+  2. **Passive RGB Anti-Spoofing (`MiniFASNet`):** Blocks printed photographs, mobile displays, and video replays (`SPOOF DETECTED - ACCESS DENIED`) before invoking recognition.
+  3. **Illumination-Invariant Twin-Safe Recognition (`LAB-CLAHE` + `ArcFace`):** Enforces a `<= 0.54` cosine ceiling and a `>= 0.10` top-2 distinct-person separation margin (`IMPOSTOR / TWIN MISMATCH - ACCESS DENIED`), augmented by capped zero-photo Adaptive Template Learning (up to 5 vectors/user).
+  4. **Isolated 15-Second Per-Person Cooldown & Relational Audit Trail:** Suppresses duplicate database writes for a verified subject remaining in frame (displaying a live UI countdown badge) without introducing delay when a different individual approaches.
+- **Real-Time Performance & Cross-Device Transport:**
+  - `MotionWakeDetector` (`cv2.absdiff`) suspends heavy inference into low-CPU `STANDBY` after 3s of stillness (~70% idle CPU reduction).
+  - Asynchronous inference (`--frame-skip 6`) paired with `SmoothBoxTracker` (EMA + quarter-res template tracking + 15% vertical head padding) maintains 30+ FPS video delivery.
+  - Native Server-Sent Events (`GET /api/stream`) provide zero-lag UI updates, instant `WEBCAM IS OFF` disconnect handling, one-click camera hardware power toggle (`POST /api/camera/toggle`), and dual camera modes (Host Server Webcam MJPEG and Cross-Device WebRTC).
 
 ---
 
@@ -63,154 +26,113 @@ flowchart LR
 ```text
 rgb-face-liveness-access-control/
 ├── app/
-│   ├── __init__.py            # Flask app factory (create_app) & error handlers
-│   ├── config.py              # Environment-driven Settings loader (.env via python-dotenv)
+│   ├── __init__.py                # Flask application factory (create_app) & JSON error handlers
+│   ├── config.py                  # Environment-driven Settings loader (.env via python-dotenv)
 │   ├── api/
-│   │   ├── routes.py          # Dashboard page & /api/health readiness probe
-│   │   ├── stream.py          # /video_feed MJPEG, /api/stream SSE, /api/camera/toggle, WebRTC
-│   │   └── users.py           # Hardened enrollment (/api/register, /api/register_frame), users, CSV export
+│   │   ├── auth.py                # Constant-time ADMIN_API_KEY authorization decorator
+│   │   ├── routes.py              # Dashboard route, /api/health probe, /api/auth/verify
+│   │   ├── stream.py              # /video_feed MJPEG, /api/stream SSE, camera toggle, WebRTC
+│   │   └── users.py               # Protected zero-photo enrollment, user deletion, DB CSV export
 │   ├── ml/
-│   │   ├── detector.py        # RetinaFace + +15% head padding + EMA/template tracker + MotionWakeDetector
-│   │   ├── liveness.py        # MiniFASNet RGB passive anti-spoofing
-│   │   ├── recognizer.py      # ArcFace 512-D + LAB-CLAHE + twin-safe matcher + adaptive templates
-│   │   ├── pipeline.py        # 4-rule real-time pipeline & strict 15s per-person cooldown tracker
-│   │   └── model_registry.py  # Explicit manifest of AI models & auto-download cache checks
+│   │   ├── detector.py            # RetinaFace, +15% padding, SmoothBoxTracker, MotionWakeDetector
+│   │   ├── liveness.py            # MiniFASNet passive RGB anti-spoofing evaluator
+│   │   ├── recognizer.py          # LAB-CLAHE + ArcFace matcher, adaptive vectors, input validation
+│   │   ├── pipeline.py            # 4-gate real-time orchestrator & 15s per-person cooldown tracker
+│   │   └── model_registry.py      # Explicit AI model manifest & cache verification
 │   ├── db/
-│   │   ├── database.py        # SQLAlchemy 2.x engine/sessions (SQLite default, PostgreSQL via DATABASE_URL)
-│   │   └── models.py          # ORM models: User, FaceEmbedding, AccessLog, DeviceNode
+│   │   ├── crypto.py              # Fernet authenticated encryption at rest for 512-D embeddings
+│   │   ├── database.py            # SQLAlchemy 2.x engine & session pool (SQLite / PostgreSQL)
+│   │   └── models.py              # ORM schema: User, FaceEmbedding, AccessLog, DeviceNode
 │   └── services/
-│       └── access_service.py  # Business logic decoupling Flask routes from DB & ML layers
+│       └── access_service.py      # Service layer isolating HTTP routes from DB and ML internals
+├── docs/
+│   ├── ARCHITECTURE.md            # End-to-end architecture diagrams, model specs & threat model
+│   └── OPERATIONS_AND_HANDOVER.md # Provisioning, PostgreSQL, Gunicorn/Docker & troubleshooting
 ├── models/
-│   └── README.md              # Model manifest & why binaries are auto-fetched, never committed
-├── static/
-│   ├── css/style.css          # Dark-slate (#0F172A / #1E293B) responsive UI (object-fit: contain)
-│   └── js/app.js              # SSE EventSource telemetry, offline screen, WebRTC & 1-click enrollment
-├── templates/
-│   └── index.html             # Executive biometric security dashboard
+│   └── README.md                  # Pre-trained weight provenance & binary exclusion policy
+├── static/                        # Responsive dark-slate CSS & SSE/WebRTC JS controller
+├── templates/                     # Executive biometric dashboard template
 ├── scripts/
-│   ├── run.sh                 # Zero-Gatekeeper macOS/Linux auto-setup & launch script
-│   ├── run.bat                # Windows one-click auto-setup & launch script
-│   └── download_models.py     # Pre-fetches & verifies all AI model weights
+│   ├── run.sh                     # macOS/Linux environment bootstrap & launcher
+│   ├── run.bat                    # Windows environment bootstrap & launcher
+│   └── download_models.py         # Pre-fetches and verifies RetinaFace, MiniFASNet & ArcFace
 ├── tests/
-│   └── test_security_and_api.py # Automated functional, cooldown, motion & adversarial input QA suite
-├── authorized_faces/
-│   └── .gitkeep               # Local face storage (all private photos gitignored)
-├── wsgi.py                    # Production WSGI entry point (Gunicorn / Waitress)
-├── app.py                     # Thin local runner calling create_app()
-├── main.py                    # Optional standalone OpenCV CLI runner
-├── register.py                # Optional standalone OpenCV CLI enrollment script
-├── .env.example               # Safe environment template (no secrets)
-├── .gitignore                 # Strict privacy & model-binary exclusions
-├── requirements.txt           # Pinned production dependencies
-└── README.md
+│   └── test_security_and_api.py   # Automated security, zero-photo, adversarial & DB test suite
+├── Dockerfile                     # Non-root Python 3.12 Slim Gunicorn container image
+├── docker-compose.yml             # Multi-service orchestration (Gunicorn app + PostgreSQL 16)
+├── wsgi.py                        # Production WSGI entry point (Gunicorn / Waitress)
+├── app.py                         # Local development runner invoking create_app()
+├── .env.example                   # Fully documented configuration & key-generation template
+├── .gitignore                     # Strict exclusion of secrets, DBs, images & model binaries
+└── requirements.txt               # Pinned production dependencies
 ```
 
 ---
 
-## Core Security & Engineering Guarantees
+## Quick Start
 
-1. **Single-Person Entry Only (`RetinaFace`)** — Immediately blocks entry (`MULTIPLE PEOPLE DETECTED - ONE PERSON AT A TIME`) whenever `len(faces) > 1`.
-2. **Passive RGB Liveness (`MiniFASNet`)** — Blocks printed photos, phone/tablet screens, and video replays (`SPOOF DETECTED - ACCESS DENIED`) and skips face matching completely.
-3. **Register Once, Work Every Day (`LAB-CLAHE` + `ArcFace` + Adaptive Learning)**
-   - Applies CLAHE on the CIE LAB luminance channel before ArcFace embedding extraction for strong lighting/outfit invariance.
-   - Enforces cosine distance `<= 0.54` AND strict top-2 distinct-person separation margin `>= 0.10` to reject identical twins and close lookalikes (`IMPOSTOR / TWIN MISMATCH - ACCESS DENIED`).
-   - **Adaptive Template Learning** (capped at 5 templates/user) saves up to 2 extra lighting snapshots automatically when `liveness >= 0.95` and `cosine <= 0.38` under new illumination.
-4. **Strict Per-Person 15-Second Cooldown** — Keyed strictly by individual identity:
-   - Same person standing in view holds `ACCESS GRANTED` cleanly with a live UI badge (`Door Unlocked — Cooldown: 14s` → `0s`) while suppressing duplicate terminal prints and CSV/DB rows.
-   - A different person stepping in front of the camera right after is verified immediately with zero cooldown delay.
-5. **Efficiency & Resilience**
-   - **Motion Proximity Wake-Up (`MotionWakeDetector`)**: Pauses heavy AI into `STANDBY - Awaiting Subject` after 3s with no motion or face (~70% idle CPU reduction), waking instantaneously on movement.
-   - **Real-Time SSE (`/api/stream`)** + **Instant Offline Screen**: Zero-lag UI updates; on `CTRL+C` or camera power-off (`POST /api/camera/toggle`), immediately hides the video stream and shows a dark `WEBCAM IS OFF` screen, auto-reconnecting when the server returns.
-   - **Input Hardening**: Enrollment strictly blocks path traversal (`../`), SQL injection, XSS payloads, oversized uploads (`413`), and corrupted images (`400`); all database queries use parameterized SQLAlchemy 2.x ORM statements.
-
----
-
-## Configuration (`.env`) & PostgreSQL Scaling
-
-Copy `.env.example` to `.env` and adjust any setting:
+### Local Development (macOS / Linux)
 
 ```bash
-cp .env.example .env
+git clone https://github.com/Srijan-SI/rgb-face-liveness-access-control.git && cd rgb-face-liveness-access-control && bash scripts/run.sh
 ```
 
-### Scaling to Multi-User PostgreSQL
+The server binds `0.0.0.0:5001` and opens **http://127.0.0.1:5001**.
 
-By default, `DATABASE_URL=sqlite:///access_control.db` requires zero setup. To scale to a centralized **PostgreSQL** database shared across multiple office doors / edge nodes:
-
-1. Create a PostgreSQL database and user:
-   ```sql
-   CREATE DATABASE biometric_access;
-   CREATE USER access_user WITH ENCRYPTED PASSWORD 'your-strong-password';
-   GRANT ALL PRIVILEGES ON DATABASE biometric_access TO access_user;
-   ```
-2. Set `DATABASE_URL` and a unique `DEVICE_NODE_ID` per door in `.env`:
-   ```env
-   APP_ENV=production
-   SECRET_KEY=<generate-via-python-secrets-token-hex-32>
-   DATABASE_URL=postgresql+psycopg2://access_user:your-strong-password@db-host:5432/biometric_access
-   DEVICE_NODE_ID=door-lobby-west
-   DEVICE_LOCATION=West Lobby Turnstile
-   ```
-3. Tables (`users`, `face_embeddings`, `access_logs`, `device_nodes`) are initialized automatically on startup via SQLAlchemy.
-
----
-
-## Production WSGI & IoT / Edge Deployment
-
-### Pre-Fetch AI Weights (Offline / Container Build)
+### Production WSGI (Gunicorn)
 
 ```bash
 source venv/bin/activate
 python scripts/download_models.py
+gunicorn --workers 1 --threads 8 --timeout 120 --bind 0.0.0.0:5001 wsgi:app
 ```
 
-### Run with Gunicorn (Production WSGI)
-
-Use **1 worker with multiple threads** (`--workers 1 --threads 8`) so a single process holds exclusive access to the local webcam hardware while serving concurrent SSE, MJPEG, and REST clients smoothly:
+### Containerized Production Stack (Docker Compose + PostgreSQL 16)
 
 ```bash
-gunicorn --workers 1 --threads 8 --bind 0.0.0.0:5001 wsgi:app
-```
-
-Check deployment readiness via the health probe:
-
-```bash
-curl http://127.0.0.1:5001/api/health
+cp .env.example .env
+# Populate SECRET_KEY, ADMIN_API_KEY, EMBEDDING_ENCRYPTION_KEY, and POSTGRES_PASSWORD in .env
+docker compose up --build -d
 ```
 
 ---
 
-## API Reference
+## API Surface
 
-| Method | Endpoint | Description |
-| --- | --- | --- |
-| `GET` | `/` | Executive biometric security dashboard UI |
-| `GET` | `/api/health` | Production healthcheck (database, device node, camera, model manifest) |
-| `GET` | `/video_feed` | Live host webcam MJPEG stream (`multipart/x-mixed-replace; boundary=frame`) |
-| `GET` | `/api/stream` | Real-time Server-Sent Events (`text/event-stream`) telemetry stream |
-| `GET` | `/api/status` | Snapshot JSON of latest verdict, liveness, similarity %, cooldown & logs |
-| `POST` | `/api/camera/toggle` | Power off (release hardware) or restart the host webcam |
-| `POST` | `/api/analyze_frame` | Verify a live WebRTC frame from iPhone, iPad, Android, Mac, or Windows |
-| `POST` | `/api/register_frame` | Enroll one pose (`front`/`left`/`right`) from a WebRTC device camera |
-| `POST` | `/api/register` | Enroll via 3 uploaded photos or host webcam capture |
-| `GET` | `/api/users` | List enrolled employees, base angles, and adaptive template counts |
-| `GET` | `/api/logs/download` | Download `access_log.csv` audit trail |
-
----
-
-## Running Automated Verification Tests
-
-```bash
-source venv/bin/activate
-python -m unittest discover -s tests -v
-```
+| Method | Endpoint | Auth | Description |
+| --- | --- | --- | --- |
+| `GET` | `/` | Public | Executive biometric dashboard UI |
+| `GET` | `/api/health` | Public | Readiness probe (DB dialect, encryption state, camera, model manifest) |
+| `POST` | `/api/auth/verify` | Key | Validates operator `ADMIN_API_KEY` for dashboard session unlock |
+| `GET` | `/video_feed` | Public | Host webcam MJPEG stream (`multipart/x-mixed-replace; boundary=frame`) |
+| `GET` | `/api/stream` | Public | Server-Sent Events (`text/event-stream`) pushing real-time telemetry & logs |
+| `GET` | `/api/status` | Public | Snapshot JSON of live verdict, liveness, similarity %, cooldown & audit logs |
+| `POST` | `/api/camera/toggle` | Public | Releases or re-initializes host webcam hardware |
+| `POST` | `/api/analyze_frame` | Public | Verifies a WebRTC frame strictly in RAM |
+| `GET` | `/api/users` | Public | Lists enrolled user profiles and stored vector counts |
+| `POST` | `/api/register` | **`ADMIN_API_KEY`** | Zero-photo enrollment (3 uploaded images or host camera) |
+| `POST` | `/api/register_frame` | **`ADMIN_API_KEY`** | Zero-photo single-angle enrollment from WebRTC camera |
+| `DELETE` | `/api/users/<folder>` | **`ADMIN_API_KEY`** | Deletes user record and cascade-purges all stored embeddings |
+| `GET` | `/api/logs/export` | **`ADMIN_API_KEY`** | Streams RFC-4180 CSV directly from SQLAlchemy `access_logs` |
 
 ---
 
-## Open-Source Credits
+## Documentation & Verification
 
-- **[serengil/deepface](https://github.com/serengil/deepface)** — Open-source Python face recognition & anti-spoofing framework.
-- **[ArcFace (InsightFace)](https://github.com/deepinsight/insightface)** — Additive Angular Margin Loss for Deep Face Recognition (Deng et al., CVPR 2019).
-- **[RetinaFace](https://github.com/deepinsight/insightface/tree/master/detection/retinaface)** — Single-stage dense face localization in the wild (Deng et al., CVPR 2020).
-- **[minivision-ai/Silent-Face-Anti-Spoofing](https://github.com/minivision-ai/Silent-Face-Anti-Spoofing)** — Pre-trained MiniFASNet RGB anti-spoofing models.
-- **[OpenCV](https://github.com/opencv/opencv-python)**, **[Flask](https://github.com/pallets/flask)**, **[SQLAlchemy](https://www.sqlalchemy.org/)**, and **[Gunicorn](https://gunicorn.org/)**.
+- **System Architecture & Threat Model:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- **Operations, PostgreSQL & Handover Guide:** [docs/OPERATIONS_AND_HANDOVER.md](docs/OPERATIONS_AND_HANDOVER.md)
+- **Model Governance:** [models/README.md](models/README.md)
+- **Run Verification Suite:**
+  ```bash
+  source venv/bin/activate
+  python -m unittest discover -s tests -v
+  ```
+
+---
+
+## Open-Source Acknowledgments
+
+- **[serengil/deepface](https://github.com/serengil/deepface)** — Face recognition and anti-spoofing inference framework.
+- **[InsightFace (ArcFace & RetinaFace)](https://github.com/deepinsight/insightface)** — Pre-trained facial localization and angular-margin embedding models.
+- **[minivision-ai/Silent-Face-Anti-Spoofing](https://github.com/minivision-ai/Silent-Face-Anti-Spoofing)** — Pre-trained MiniFASNet passive RGB liveness models.
+- **[OpenCV](https://github.com/opencv/opencv-python)**, **[Flask](https://github.com/pallets/flask)**, **[SQLAlchemy](https://www.sqlalchemy.org/)**, **[cryptography](https://cryptography.io/)**, and **[Gunicorn](https://gunicorn.org/)**.

@@ -1,8 +1,18 @@
 """
-Production WSGI entry point (`wsgi.py`) for Gunicorn / Waitress deployment.
+Module Purpose:
+    Production WSGI entrypoint (`wsgi:app`) for Gunicorn, Waitress, or
+    containerized deployments.
 
-Example (single worker with threads to maintain exclusive webcam hardware access):
-    gunicorn --workers 1 --threads 8 --bind 0.0.0.0:5001 wsgi:app
+Invoked By:
+    Gunicorn (`gunicorn --workers 1 --threads 8 --bind 0.0.0.0:5001 wsgi:app`)
+    and `Dockerfile` CMD.
+
+Dependencies & Data Flow:
+    Imports `create_app` from `app/__init__.py`, loads `.env` configuration,
+    pre-loads AI models, initializes SQLAlchemy, and exposes the WSGI callable.
+
+Configurable Parameters:
+    All runtime settings via `.env` / container environment variables.
 """
 
 from __future__ import annotations

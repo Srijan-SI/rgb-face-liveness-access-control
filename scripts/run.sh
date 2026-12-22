@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Zero-Gatekeeper macOS/Linux auto-setup & launch script for
-# RGB Face Liveness & Biometric Office Access Control.
+# Production-aligned macOS/Linux environment bootstrap and server launcher.
 #
 # Usage:
 #   bash scripts/run.sh
@@ -13,12 +12,12 @@ PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${PROJECT_DIR}"
 
 if ! command -v python3 >/dev/null 2>&1; then
-  echo "Error: python3 (3.10+) is required."
+  echo "Error: Python 3.10+ is required."
   exit 1
 fi
 
 if [ ! -f "${PROJECT_DIR}/.env" ] && [ -f "${PROJECT_DIR}/.env.example" ]; then
-  echo "[0/3] Creating local .env from .env.example ..."
+  echo "[0/3] Bootstrapping local .env from .env.example ..."
   cp "${PROJECT_DIR}/.env.example" "${PROJECT_DIR}/.env"
 fi
 
@@ -30,12 +29,12 @@ if [ ! -x "${VENV_PY}" ]; then
   python3 -m venv "${VENV_DIR}"
 fi
 
-if ! "${VENV_PY}" -c "import flask, deepface, cv2, pandas, tf_keras, sqlalchemy, dotenv, gunicorn" >/dev/null 2>&1; then
-  echo "[2/3] Installing production dependencies from requirements.txt ..."
+if ! "${VENV_PY}" -c "import flask, deepface, cv2, pandas, tf_keras, sqlalchemy, dotenv, gunicorn, cryptography" >/dev/null 2>&1; then
+  echo "[2/3] Installing pinned dependencies from requirements.txt ..."
   "${VENV_PY}" -m pip install --upgrade pip
   "${VENV_PY}" -m pip install -r "${PROJECT_DIR}/requirements.txt"
 else
-  echo "[2/3] Production dependencies verified in ./venv."
+  echo "[2/3] Dependencies verified in ./venv."
 fi
 
 echo "[3/3] Launching RGB Biometric Office Access Control on http://127.0.0.1:5001 ..."

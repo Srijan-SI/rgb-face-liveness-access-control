@@ -1,10 +1,30 @@
 """
-Centralized environment-driven configuration loader (`app/config.py`).
+Module Purpose:
+    Centralized, environment-driven runtime configuration loader (`Settings`)
+    and immutable biometric/UI protocol constants. Enforces strict separation
+    of secrets and deployment parameters from application source code.
 
-All runtime parameters (ports, database URL, secrets, biometric thresholds,
-camera defaults, cooldown timers, and motion standby tuning) are loaded from
-environment variables / `.env` via `python-dotenv`. No personal paths or
-hardcoded secrets are embedded in source code.
+Invoked By:
+    `app/__init__.py`, `app.py`, `wsgi.py`, `app/services/access_service.py`,
+    `app/ml/*`, `app/api/*`, and automated tests in `tests/`.
+
+Dependencies & Data Flow:
+    Reads `.env` at repository root via `python-dotenv` (without overriding
+    explicit OS environment variables), normalizes `DATABASE_URL` for
+    SQLAlchemy 2.x (SQLite or PostgreSQL), and exposes a typed `Settings`
+    dataclass consumed across all application layers.
+
+Configurable Parameters:
+    APP_ENV, SECRET_KEY, ADMIN_API_KEY, EMBEDDING_ENCRYPTION_KEY, HOST, PORT,
+    MAX_UPLOAD_MB, DATABASE_URL, DEVICE_NODE_ID, DEVICE_LOCATION,
+    ARC_COSINE_THRESHOLD, TOP2_MARGIN_THRESHOLD, MIN_FACE_SHARPNESS,
+    REGISTRATION_MIN_SHARPNESS, MIN_FACE_SIZE_PX, COOLDOWN_SEC,
+    ADAPTIVE_LEARNING_ENABLED, ADAPTIVE_MAX_TEMPLATES, ADAPTIVE_MIN_LIVENESS,
+    ADAPTIVE_MAX_COSINE, ADAPTIVE_MIN_LIGHTING_DELTA, ADAPTIVE_COOLDOWN_SEC,
+    CAMERA_INDEX, FRAME_SKIP, WARMUP_FRAMES, INFERENCE_WIDTH, INFERENCE_HEIGHT,
+    TARGET_FPS, MOTION_DIFF_THRESHOLD, MOTION_MIN_RATIO, IDLE_STANDBY_SEC,
+    BOX_EMA_ALPHA, BOX_VERTICAL_PADDING_RATIO, BOX_HORIZONTAL_PADDING_RATIO,
+    BOX_STALE_TIMEOUT_SEC.
 """
 
 from __future__ import annotations
@@ -16,31 +36,30 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-# Resolve repository root dynamically (never hardcode user-specific paths)
+# Resolve repository root dynamically to avoid machine-specific filesystem paths.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-# Load local `.env` if present without overriding explicit process env vars
+# Load local `.env` if present while preserving container/shell environment overrides.
 load_dotenv(PROJECT_ROOT / ".env", override=False)
 
 # ---------------------------------------------------------------------------
-# Supported Media & Model Identifiers
+# Pre-Trained Model Identifiers & Signal-Processing Constants
 # ---------------------------------------------------------------------------
-INDEX_FILENAME = "arcface_clahe_index.npz"
-IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
-
 MODEL_NAME = "ArcFace"
 DETECTOR_BACKEND = "retinaface"
 DISTANCE_METRIC = "cosine"
 SPOOF_MODEL_NAME = "Fasnet"
 
+# LAB-CLAHE parameters chosen to normalize ambient illumination without amplifying sensor noise.
 CLAHE_CLIP_LIMIT = 2.0
 CLAHE_TILE_GRID_SIZE = (8, 8)
 
+# macOS Continuity Camera frequently binds index 0; probe built-in index 1 first.
 CAMERA_FALLBACK_ORDER = (1, 0, 2)
 JPEG_QUALITY = 84
 
 # ---------------------------------------------------------------------------
-# Enrollment Pose Prompts
+# Three-Pose Enrollment Protocol
 # ---------------------------------------------------------------------------
 CAPTURE_ANGLES: tuple[tuple[str, str], ...] = (
     ("front", "Look straight at the camera"),
@@ -50,7 +69,7 @@ CAPTURE_ANGLES: tuple[tuple[str, str], ...] = (
 REQUIRED_ANGLES: tuple[str, ...] = tuple(angle for angle, _ in CAPTURE_ANGLES)
 
 # ---------------------------------------------------------------------------
-# Exact Security Status Banners
+# Canonical Security Gate Status Messages
 # ---------------------------------------------------------------------------
 MSG_MULTIPLE_PEOPLE = "MULTIPLE PEOPLE DETECTED - ONE PERSON AT A TIME"
 MSG_SPOOF_DETECTED = "SPOOF DETECTED - ACCESS DENIED"
@@ -62,21 +81,34 @@ MSG_BLURRY_FRAME = "HOLD STILL - FOCUSING..."
 MSG_NO_USERS = "NO REGISTERED USERS - REGISTER VIA DASHBOARD"
 MSG_CAMERA_OFF = "WEBCAM IS OFF - Camera Paused"
 
-# OpenCV BGR Palette
-COLOR_RED = (68, 68, 239)      # Rose/Crimson (#EF4444)
+# OpenCV BGR Color Palette aligned with the web dashboard theme.
+COLOR_RED = (68, 68, 239)      # Crimson (#EF4444)
 COLOR_GREEN = (129, 185, 16)   # Emerald (#10B981)
 COLOR_AMBER = (11, 158, 245)   # Amber (#F59E0B)
-COLOR_SLATE = (184, 163, 148)  # Slate
+COLOR_SLATE = (184, 163, 148)  # Muted Slate
 COLOR_WHITE = (249, 245, 241)
 COLOR_DARK = (30, 23, 15)      # Deep Slate (#0F172A)
 
 
 def _env_str(key: str, default: str) -> str:
+    """Read a trimmed string environment variable with fallback default."""
     val = os.getenv(key)
     return val.strip() if val is not None and val.strip() != "" else default
 
 
+def _env_optional_str(key: str) -> str | None:
+    """Read an optional secret environment variable, treating placeholders as unset."""
+    val = os.getenv(key)
+    if val is None:
+        return None
+    stripped = val.strip()
+    if not stripped or stripped.startswith("change-me"):
+        return None
+    return stripped
+
+
 def _env_int(key: str, default: int) -> int:
+    """Parse an integer environment variable safely, falling back on malformed values."""
     val = os.getenv(key)
     if val is None or val.strip() == "":
         return default
@@ -87,6 +119,7 @@ def _env_int(key: str, default: int) -> int:
 
 
 def _env_float(key: str, default: float) -> float:
+    """Parse a float environment variable safely, falling back on malformed values."""
     val = os.getenv(key)
     if val is None or val.strip() == "":
         return default
@@ -97,22 +130,20 @@ def _env_float(key: str, default: float) -> float:
 
 
 def _env_bool(key: str, default: bool) -> bool:
+    """Parse a boolean environment flag (`true`/`1`/`yes`/`on`)."""
     val = os.getenv(key)
     if val is None or val.strip() == "":
         return default
     return val.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _resolve_path(raw: str) -> Path:
-    path = Path(raw).expanduser()
-    return path if path.is_absolute() else (PROJECT_ROOT / path)
-
-
 def normalize_database_url(raw_url: str) -> str:
     """
-    Normalize database connection URLs for SQLAlchemy 2.x.
-    Converts legacy `postgres://` URIs to `postgresql+psycopg2://` and resolves
-    relative SQLite paths cleanly against PROJECT_ROOT.
+    Normalize database connection URIs for SQLAlchemy 2.x compatibility.
+
+    Converts legacy `postgres://` and un-drivered `postgresql://` URIs to
+    `postgresql+psycopg2://` and resolves relative SQLite filenames against
+    `PROJECT_ROOT` so behavior is independent of current working directory.
     """
     url = raw_url.strip()
     if url.startswith("postgres://"):
@@ -129,25 +160,27 @@ def normalize_database_url(raw_url: str) -> str:
 
 @dataclass(slots=True)
 class Settings:
-    """Typed application settings populated from `.env` / environment variables."""
+    """Strongly typed runtime configuration shared across all service layers."""
 
-    # Server & security
+    # Runtime & security credentials (loaded exclusively from `.env` / process env)
     app_env: str = "development"
     secret_key: str = field(default_factory=lambda: secrets.token_hex(32))
-    host: str = "0.0.0.0"
+    admin_api_key: str | None = None
+    embedding_encryption_key: str | None = None
+    host: str = "0.0.0.0"  # noqa: S104  # Intentional LAN/container bind; override via HOST in .env
     port: int = 5001
     max_upload_mb: int = 24
 
-    # Database & local storage
+    # Database connection (SQLite local default; PostgreSQL in multi-node production)
     database_url: str = "sqlite:///access_control.db"
-    db_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "authorized_faces")
-    log_file: Path = field(default_factory=lambda: PROJECT_ROOT / "access_log.csv")
 
-    # IoT / Edge node identity
+    # Edge / IoT node metadata for distributed multi-door telemetry
     device_node_id: str = "edge-node-01"
     device_location: str = "Main Office Entrance"
 
-    # Biometric recognition & twin-safety thresholds
+    # Biometric matching & quality thresholds
+    # 0.54 balances daily illumination/attire variance with CLAHE normalization;
+    # top2_margin >= 0.10 enforces strict separation between identical twins/lookalikes.
     strict_threshold: float = 0.54
     top2_margin: float = 0.10
     min_sharpness: float = 30.0
@@ -155,7 +188,7 @@ class Settings:
     min_face_size_px: int = 75
     cooldown_sec: float = 15.0
 
-    # Adaptive Template Learning (register once, improve across lighting)
+    # In-memory & database Adaptive Template Learning (zero images written to disk)
     adaptive_learning: bool = True
     adaptive_max_templates: int = 5
     adaptive_min_liveness: float = 0.95
@@ -163,7 +196,7 @@ class Settings:
     adaptive_min_lighting_delta: float = 12.0
     adaptive_cooldown_sec: float = 30.0
 
-    # Camera, motion wake-up & EMA box tracking
+    # Video pipeline, motion wake-up & EMA bounding-box smoothing
     camera_index: int = 1
     frame_skip: int = 6
     warmup_frames: int = 10
@@ -180,22 +213,19 @@ class Settings:
 
     @classmethod
     def from_env(cls, **overrides) -> "Settings":
-        """Build `Settings` from environment variables with optional overrides."""
-        raw_secret = os.getenv("SECRET_KEY", "").strip()
-        if not raw_secret or raw_secret.startswith("change-me"):
-            raw_secret = secrets.token_hex(32)
-
+        """Construct `Settings` from environment variables with optional keyword overrides."""
+        raw_secret = _env_optional_str("SECRET_KEY") or secrets.token_hex(32)
         raw_db_url = _env_str("DATABASE_URL", "sqlite:///access_control.db")
 
         data = {
             "app_env": _env_str("APP_ENV", "development"),
             "secret_key": raw_secret,
-            "host": _env_str("HOST", "0.0.0.0"),
+            "admin_api_key": _env_optional_str("ADMIN_API_KEY"),
+            "embedding_encryption_key": _env_optional_str("EMBEDDING_ENCRYPTION_KEY"),
+            "host": _env_str("HOST", "0.0.0.0"),  # noqa: S104  # Controlled via HOST env var
             "port": _env_int("PORT", 5001),
             "max_upload_mb": _env_int("MAX_UPLOAD_MB", 24),
             "database_url": normalize_database_url(raw_db_url),
-            "db_dir": _resolve_path(_env_str("AUTHORIZED_FACES_DIR", "authorized_faces")),
-            "log_file": _resolve_path(_env_str("ACCESS_LOG_PATH", "access_log.csv")),
             "device_node_id": _env_str("DEVICE_NODE_ID", "edge-node-01"),
             "device_location": _env_str("DEVICE_LOCATION", "Main Office Entrance"),
             "strict_threshold": _env_float("ARC_COSINE_THRESHOLD", 0.54),
@@ -225,11 +255,9 @@ class Settings:
             "box_stale_timeout_sec": _env_float("BOX_STALE_TIMEOUT_SEC", 1.2),
         }
         for key, value in overrides.items():
-            if value is not None:
-                if key == "database_url":
+            if key in data:
+                if key == "database_url" and value is not None:
                     data[key] = normalize_database_url(str(value))
-                elif key in ("db_dir", "log_file") and not isinstance(value, Path):
-                    data[key] = _resolve_path(str(value))
-                else:
+                elif value is not None or key in ("admin_api_key", "embedding_encryption_key"):
                     data[key] = value
         return cls(**data)

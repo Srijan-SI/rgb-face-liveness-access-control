@@ -1,9 +1,19 @@
 """
-Production Flask Application Factory (`app/__init__.py`).
+Module Purpose:
+    Production Flask application factory (`create_app`) wiring configuration,
+    `AccessControlService`, API blueprints, and non-verbose JSON error handlers.
 
-Usage:
-    from app import create_app
-    flask_app = create_app()
+Invoked By:
+    `wsgi.py` (Gunicorn/Waitress production server), `app.py` (local development
+    runner), and `tests/test_security_and_api.py`.
+
+Dependencies & Data Flow:
+    Loads `Settings` from `.env` -> initializes `AccessControlService`
+    (SQLAlchemy DB, Fernet cipher, ML pipeline, host webcam stream) -> registers
+    `routes_bp`, `stream_bp`, and `users_bp`.
+
+Configurable Parameters:
+    All runtime settings via `app.config.Settings`.
 """
 
 from __future__ import annotations
@@ -11,7 +21,7 @@ from __future__ import annotations
 import atexit
 
 from flask import Flask, jsonify
-from werkzeug.exceptions import RequestEntityTooLarge
+from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 
 from app.api import routes_bp, stream_bp, users_bp
 from app.config import PROJECT_ROOT, Settings
@@ -22,7 +32,7 @@ def create_app(
     settings: Settings | None = None,
     start_hardware: bool = True,
 ) -> Flask:
-    """Create, wire, and configure the Flask Biometric Access Control application."""
+    """Create and configure the Flask Biometric Access Control application."""
     cfg = settings or Settings.from_env()
 
     flask_app = Flask(
@@ -39,7 +49,6 @@ def create_app(
     if start_hardware:
         atexit.register(service.shutdown)
 
-    # Register modular API blueprints
     flask_app.register_blueprint(routes_bp)
     flask_app.register_blueprint(stream_bp)
     flask_app.register_blueprint(users_bp)
@@ -55,6 +64,16 @@ def create_app(
             ),
             413,
         )
+
+    @flask_app.errorhandler(HTTPException)
+    def handle_http_exception(err: HTTPException):
+        # Return concise JSON for API routes without leaking server internals.
+        return jsonify({"ok": False, "error": err.description or err.name}), err.code or 500
+
+    @flask_app.errorhandler(Exception)
+    def handle_unexpected_exception(_err: Exception):
+        # Never expose raw tracebacks in production error responses.
+        return jsonify({"ok": False, "error": "Internal server error."}), 500
 
     return flask_app
 

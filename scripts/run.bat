@@ -1,20 +1,19 @@
 @echo off
-REM One-click Windows auto-setup and launch script for
-REM RGB Face Liveness & Biometric Office Access Control.
+REM Production-aligned Windows environment bootstrap and server launcher.
 
 setlocal
 cd /d "%~dp0.."
 
 where python >nul 2>&1
 if %ERRORLEVEL% NEQ 0 (
-    echo Error: Python 3.10+ is required and must be on PATH.
+    echo Error: Python 3.10+ is required and must be available on PATH.
     pause
     exit /b 1
 )
 
 if not exist ".env" (
     if exist ".env.example" (
-        echo [0/3] Creating local .env from .env.example ...
+        echo [0/3] Bootstrapping local .env from .env.example ...
         copy /Y ".env.example" ".env" >nul
     )
 )
@@ -29,9 +28,9 @@ if not exist "venv\Scripts\python.exe" (
     )
 )
 
-"venv\Scripts\python.exe" -c "import flask, deepface, cv2, pandas, tf_keras, sqlalchemy, dotenv" >nul 2>&1
+"venv\Scripts\python.exe" -c "import flask, deepface, cv2, pandas, tf_keras, sqlalchemy, dotenv, cryptography" >nul 2>&1
 if %ERRORLEVEL% NEQ 0 (
-    echo [2/3] Installing production dependencies from requirements.txt ...
+    echo [2/3] Installing pinned dependencies from requirements.txt ...
     "venv\Scripts\python.exe" -m pip install --upgrade pip
     "venv\Scripts\python.exe" -m pip install -r requirements.txt
     if %ERRORLEVEL% NEQ 0 (
@@ -40,7 +39,7 @@ if %ERRORLEVEL% NEQ 0 (
         exit /b 1
     )
 ) else (
-    echo [2/3] Production dependencies verified in .\venv.
+    echo [2/3] Dependencies verified in .\venv.
 )
 
 echo [3/3] Launching RGB Biometric Office Access Control on http://127.0.0.1:5001 ...

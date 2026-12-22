@@ -6,7 +6,7 @@
   <title>Biometric Office Access Control</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}" />
 </head>
-<body>
+<body data-admin-auth="{{ 'true' if admin_auth_required else 'false' }}">
   <!-- Sticky Executive Header -->
   <header class="topbar">
     <div class="topbar-inner">
@@ -15,7 +15,7 @@
         <div>
           <div class="brand-title">RGB Biometric Office Access Control</div>
           <div class="brand-sub">
-            RetinaFace &bull; MiniFASNet Anti-Spoof &bull; CLAHE ArcFace (&le; {{ "%.2f"|format(threshold) }}, gap &ge; {{ "%.2f"|format(top2_margin) }})
+            Zero-Photo Vector Vault &bull; RetinaFace &bull; MiniFASNet &bull; CLAHE ArcFace (&le; {{ "%.2f"|format(threshold) }}, gap &ge; {{ "%.2f"|format(top2_margin) }})
           </div>
         </div>
       </div>
@@ -26,9 +26,12 @@
           <span id="camLabel">Connecting...</span>
         </span>
         <span class="pill" id="fpsBadge">-- FPS</span>
-        <span class="pill pill-mono" title="Open on iPhone, iPad, or Android on the same Wi-Fi">
+        <span class="pill pill-mono" title="Open on iPhone, iPad, or Android on the same LAN">
           LAN: {{ lan_url }}
         </span>
+        <button class="btn btn-secondary btn-sm" type="button" id="btnAdminAuth">
+          Admin Key
+        </button>
         <button class="btn btn-primary" type="button" id="openEnrollBtn">
           + Enroll Employee
         </button>
@@ -38,7 +41,7 @@
 
   <!-- Main Workspace -->
   <main class="dashboard">
-    <!-- Left Column: Live Camera Viewport + Audit Log -->
+    <!-- Left Column: Live Camera Viewport + Database Audit Log -->
     <section class="column">
       <div class="card">
         <div class="card-header">
@@ -59,14 +62,12 @@
             <span id="viewportPillText">Connecting to live stream...</span>
           </div>
 
-          <!-- Host MJPEG Stream (src managed cleanly by app.js to avoid frozen frames) -->
           <img
             id="hostStreamImg"
             class="viewport-media hidden"
             alt="Host Server Biometric Webcam Feed"
           />
 
-          <!-- Cross-Device WebRTC Stream (iPhone / iPad / Android / Laptop) -->
           <video
             id="deviceVideo"
             class="viewport-media hidden"
@@ -76,7 +77,6 @@
           ></video>
           <canvas id="overlayCanvas" class="viewport-canvas hidden"></canvas>
 
-          <!-- Clean Dark Offline / Camera Paused Placeholder Overlay -->
           <div class="offline-overlay" id="offlineOverlay">
             <div class="offline-icon" aria-hidden="true">
               <svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -93,10 +93,10 @@
         <div class="viewport-notice hidden" id="viewportNotice"></div>
       </div>
 
-      <!-- Live Audit Log Card -->
+      <!-- Live Database Audit Log Card -->
       <div class="card">
         <div class="card-header">
-          <span class="card-title">Live Access Audit Log</span>
+          <span class="card-title">Live Access Audit Log (Database)</span>
           <div class="log-controls">
             <input
               type="search"
@@ -106,9 +106,9 @@
               aria-label="Filter audit logs"
             />
             <span class="pill" id="logCountBadge">0 entries</span>
-            <a class="btn btn-secondary btn-sm" href="/api/logs/download" download="access_log.csv">
-              Download CSV
-            </a>
+            <button class="btn btn-secondary btn-sm" type="button" id="btnExportCsv">
+              Export CSV
+            </button>
           </div>
         </div>
 
@@ -143,7 +143,6 @@
         <div class="verdict-title" id="verdictTitle">Connecting to server...</div>
         <div class="verdict-identity" id="verdictIdentity">Awaiting live single-person verification</div>
 
-        <!-- Live Per-Person 15-Second Cooldown Countdown Badge -->
         <div class="cooldown-badge hidden" id="cooldownBadge">
           <span class="cooldown-dot"></span>
           <span id="cooldownText">Door Unlocked — Cooldown: 15s</span>
@@ -179,30 +178,29 @@
       <!-- Registered Personnel Card -->
       <div class="card">
         <div class="card-header">
-          <span class="card-title">Registered Personnel</span>
+          <span class="card-title">Enrolled Vector Profiles</span>
           <span class="pill" id="userCountBadge">0 employees</span>
         </div>
         <div class="users-list" id="usersList">
-          <div class="empty-state">Loading registered personnel...</div>
+          <div class="empty-state">Loading enrolled personnel...</div>
         </div>
       </div>
     </section>
   </main>
 
-  <!-- Guided 1-Click 3-Angle Enrollment Modal -->
+  <!-- Guided 1-Click 3-Angle Zero-Photo Enrollment Modal -->
   <div class="modal-backdrop hidden" id="enrollModal" role="dialog" aria-modal="true" aria-labelledby="enrollModalTitle">
     <div class="modal">
       <div class="modal-header">
-        <h2 class="modal-title" id="enrollModalTitle">Enroll New Employee</h2>
+        <h2 class="modal-title" id="enrollModalTitle">Zero-Photo Employee Enrollment</h2>
         <button class="modal-close" type="button" id="closeEnrollBtn" aria-label="Close">&times;</button>
       </div>
 
       <div class="tabs">
         <button class="tab-btn active" type="button" data-tab="guided">Guided 3-Angle Capture</button>
-        <button class="tab-btn" type="button" data-tab="upload">Upload 3 Photos</button>
+        <button class="tab-btn" type="button" data-tab="upload">Upload 3 Photos (RAM Only)</button>
       </div>
 
-      <!-- Tab 1: Guided 1-Click 3-Angle Auto-Capture -->
       <div id="tabGuided">
         <div class="field">
           <label for="guidedName">Employee Full Name</label>
@@ -230,11 +228,10 @@
         </div>
 
         <button class="btn btn-primary btn-full" type="button" id="startAutoEnrollBtn">
-          Start 1-Click 3-Angle Auto-Enrollment (~5s)
+          Start 1-Click 3-Angle Vector Enrollment (~5s)
         </button>
       </div>
 
-      <!-- Tab 2: Upload 3 Photos -->
       <div id="tabUpload" class="hidden">
         <form id="uploadForm" enctype="multipart/form-data">
           <div class="field">
@@ -242,24 +239,44 @@
             <input type="text" id="uploadName" name="name" placeholder="e.g. Jane Doe" autocomplete="off" required />
           </div>
           <div class="field">
-            <label for="fileFront">Front Angle Photo</label>
+            <label for="fileFront">Front Angle Image (discarded after vector extraction)</label>
             <input type="file" id="fileFront" name="front" accept="image/*" required />
           </div>
           <div class="field">
-            <label for="fileLeft">Left Angle Photo</label>
+            <label for="fileLeft">Left Angle Image (discarded after vector extraction)</label>
             <input type="file" id="fileLeft" name="left" accept="image/*" required />
           </div>
           <div class="field">
-            <label for="fileRight">Right Angle Photo</label>
+            <label for="fileRight">Right Angle Image (discarded after vector extraction)</label>
             <input type="file" id="fileRight" name="right" accept="image/*" required />
           </div>
           <button class="btn btn-blue btn-full" type="submit" id="uploadSubmitBtn">
-            Upload &amp; Index CLAHE Templates
+            Extract &amp; Store Encrypted Vectors
           </button>
         </form>
       </div>
 
       <div class="feedback hidden" id="enrollFeedback"></div>
+    </div>
+  </div>
+
+  <!-- Operator Admin API Key Authentication Modal -->
+  <div class="modal-backdrop hidden" id="authModal" role="dialog" aria-modal="true" aria-labelledby="authModalTitle">
+    <div class="modal">
+      <div class="modal-header">
+        <h2 class="modal-title" id="authModalTitle">Administrative Authorization</h2>
+        <button class="modal-close" type="button" id="closeAuthBtn" aria-label="Close">&times;</button>
+      </div>
+      <form id="authForm">
+        <div class="field">
+          <label for="adminKeyInput">Operator ADMIN_API_KEY (stored in session memory only)</label>
+          <input type="password" id="adminKeyInput" placeholder="Enter ADMIN_API_KEY from .env" autocomplete="off" required />
+        </div>
+        <button class="btn btn-primary btn-full" type="submit" id="authSubmitBtn">
+          Verify &amp; Unlock Admin Actions
+        </button>
+      </form>
+      <div class="feedback hidden" id="authFeedback"></div>
     </div>
   </div>
 

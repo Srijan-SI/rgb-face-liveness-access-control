@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 """
-Pre-fetch and verify all pre-trained open-source AI model weights
-(RetinaFace, MiniFASNet, and ArcFace) into DeepFace's local weights cache.
+Module Purpose:
+    Standalone provisioning utility to pre-fetch and verify all pre-trained
+    open-source biometric neural weights (RetinaFace, MiniFASNet, ArcFace)
+    prior to production deployment or container image freezing.
 
-Useful for Docker builds, CI checks, or edge/IoT node provisioning.
+Invoked By:
+    Operators, CI pipelines, or Docker image build steps (`python scripts/download_models.py`).
 
-Usage:
-    python scripts/download_models.py
+Dependencies & Data Flow:
+    Invokes `app/ml/model_registry.preload_all_models()` to download official
+    weights into DeepFace's cache directory and outputs a JSON verification report.
+
+Configurable Parameters:
+    `DEEPFACE_HOME` (optional override for weights cache directory).
 """
 
 from __future__ import annotations
@@ -15,7 +22,6 @@ import json
 import sys
 from pathlib import Path
 
-# Ensure repository root is importable when invoked as `python scripts/download_models.py`
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -24,16 +30,17 @@ from app.ml.model_registry import get_weights_dir, preload_all_models  # noqa: E
 
 
 def main() -> int:
-    print(f"Target weights cache directory: {get_weights_dir()}")
-    print("Downloading / verifying RetinaFace, MiniFASNet, and ArcFace weights...")
+    """Download, load, and verify all biometric neural network weights."""
+    print(f"Weights cache directory: {get_weights_dir()}")
+    print("Pre-fetching and verifying RetinaFace, MiniFASNet, and ArcFace...")
     manifest = preload_all_models()
     print(json.dumps(manifest, indent=2))
 
     missing = [m["name"] for m in manifest if not m["weights_cached"]]
     if missing:
-        print(f"Warning: Could not confirm cached weight files for: {', '.join(missing)}")
+        print(f"Warning: Could not verify cached weight files for: {', '.join(missing)}")
     else:
-        print("All biometric AI models downloaded and verified successfully.")
+        print("All biometric models verified and ready for serving.")
     return 0
 
 

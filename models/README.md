@@ -1,22 +1,22 @@
-# Pre-Trained Open-Source Biometric Models
+# Pre-Trained Biometric Model Registry & Weight Governance
 
-This project uses **zero custom-trained weights** and **never commits large model binaries** (`*.h5`, `*.pth`, `*.onnx`) to Git. Instead, all open-source weights are declared in `app/ml/model_registry.py` and automatically fetched & cached locally in `~/.deepface/weights/` (or `$DEEPFACE_HOME/.deepface/weights/`) on first launch or via `scripts/download_models.py`.
+This repository embeds **zero custom-trained neural network binaries** (`*.h5`, `*.pth`, `*.onnx`). All models are declared in `app/ml/model_registry.py` and fetched automatically from verified upstream releases into `~/.deepface/weights/` (or `$DEEPFACE_HOME/.deepface/weights/`) during initial startup or container provisioning.
 
-## Model Manifest
+## Model Specifications
 
-| Pipeline Stage | Model | Task | Source Repository | Role |
+| Pipeline Stage | Model | Task Identifier | Upstream Source | Functional Role |
 | --- | --- | --- | --- | --- |
-| 1. Face Detection | **RetinaFace** | `face_detector` | [InsightFace](https://github.com/deepinsight/insightface) / [DeepFace](https://github.com/serengil/deepface) | High-precision bounding box localization & strict single-person enforcement |
-| 2. Passive RGB Liveness | **MiniFASNet** (`MiniFASNetV2` + `MiniFASNetV1SE`) | `spoofing` | [minivision-ai/Silent-Face-Anti-Spoofing](https://github.com/minivision-ai/Silent-Face-Anti-Spoofing) | Blocks printed photos, phone/tablet screens, and video replays on standard RGB webcams |
-| 3. Biometric Recognition | **ArcFace** (`ResNet-100`, 512-D cosine) | `facial_recognition` | [InsightFace](https://github.com/deepinsight/insightface) | Lighting-normalized (LAB-CLAHE) 512-D embeddings with strict cosine (`<= 0.54`) and top-2 twin separation (`>= 0.10`) |
+| 1. Detection & Multiplicity | **RetinaFace** | `face_detector` (`retinaface`) | [InsightFace](https://github.com/deepinsight/insightface) / [serengil/deepface](https://github.com/serengil/deepface) | Dense facial localization, five-point alignment, and strict single-subject enforcement (`len(faces) == 1`). |
+| 2. Passive RGB Anti-Spoofing | **MiniFASNet** (`MiniFASNetV2` + `MiniFASNetV1SE`) | `spoofing` (`Fasnet`) | [minivision-ai/Silent-Face-Anti-Spoofing](https://github.com/minivision-ai/Silent-Face-Anti-Spoofing) | Distinguishes live human skin from printed photographs, digital displays, and video replays on standard RGB sensors. |
+| 3. Biometric Verification | **ArcFace** (`ResNet-100`, 512-D) | `facial_recognition` (`ArcFace`) | [InsightFace](https://github.com/deepinsight/insightface) | Produces unit-length 512-D angular-margin embeddings from LAB-CLAHE normalized crops for twin-safe cosine comparison (`<= 0.54`, top-2 gap `>= 0.10`). |
 
-## Why Binaries Are Excluded from Git
+## Rationale for Excluding Model Binaries from Git
 
-- **Repository Hygiene:** Pre-trained neural weights total >250 MB; committing them bloats Git history and slows clones.
-- **Reproducibility & Auditability:** `scripts/download_models.py` fetches official upstream checkpoints cleanly and verifies every model loads into TensorFlow/Keras before serving production traffic.
-- **Container / Edge Pre-Warming:** In Docker or edge deployments, run `python scripts/download_models.py` during image build so nodes boot offline with zero runtime download latency.
+1. **Repository Maintainability:** Combined checkpoint binaries exceed 250 MB; committing them degrades clone performance and pollutes Git history.
+2. **Deterministic Provisioning:** `scripts/download_models.py` pre-fetches and validates every model weight prior to serving traffic or freezing a Docker image.
+3. **Runtime Observability:** `GET /api/health` surfaces the complete model manifest and local weight cache status for orchestrator readiness probes.
 
-## Pre-Fetch & Verify Weights
+## Provisioning Command
 
 ```bash
 source venv/bin/activate

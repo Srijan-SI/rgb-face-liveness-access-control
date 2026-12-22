@@ -1,13 +1,29 @@
 """
-Enrollment, user management, and CSV audit log download routes (`app/api/users.py`).
+Module Purpose:
+    User management, zero-photo biometric enrollment, user deletion, and
+    database-backed CSV audit export routes (`app/api/users.py`).
+
+Invoked By:
+    Registered as `users_bp` by `app/__init__.py`.
+
+Dependencies & Data Flow:
+    Protects mutating and sensitive administrative endpoints (`POST /api/register`,
+    `POST /api/register_frame`, `DELETE /api/users/<folder>`, `GET /api/logs/export`)
+    with `@require_admin_auth`, validates all inputs strictly, and delegates
+    in-RAM embedding extraction and SQLAlchemy persistence to `AccessControlService`.
+
+Configurable Parameters:
+    `ADMIN_API_KEY`, `MAX_UPLOAD_MB`, `REGISTRATION_MIN_SHARPNESS`.
 """
 
 from __future__ import annotations
 
+import math
 import time
 
-from flask import Blueprint, Response, current_app, jsonify, request
+from flask import Blueprint, Response, current_app, jsonify, request, stream_with_context
 
+from app.api.auth import require_admin_auth
 from app.config import REQUIRED_ANGLES
 from app.ml.recognizer import validate_and_sanitize_name
 from app.services.access_service import (
@@ -25,26 +41,38 @@ def _service() -> AccessControlService:
 
 @users_bp.get("/api/users")
 def api_users():
+    """Return enrolled employees and stored template counts (no raw images)."""
     users = _service().list_users()
     return jsonify({"users": users, "count": len(users)})
 
 
-@users_bp.get("/api/logs/download")
-def api_logs_download():
-    csv_text = _service().export_logs_csv()
+@users_bp.delete("/api/users/<path:folder_name>")
+@require_admin_auth
+def api_delete_user(folder_name: str):
+    """Protected endpoint to delete an employee and purge all stored FaceEmbeddings."""
+    body, code = _service().delete_user(folder_name)
+    return jsonify(body), code
+
+
+@users_bp.get("/api/logs/export")
+@require_admin_auth
+def api_logs_export():
+    """Protected endpoint streaming an RFC-4180 CSV export directly from SQLAlchemy."""
+    svc = _service()
     return Response(
-        csv_text,
+        stream_with_context(svc.iter_logs_csv()),
         mimetype="text/csv",
         headers={
-            "Content-Disposition": 'attachment; filename="access_log.csv"',
-            "Cache-Control": "no-cache",
+            "Content-Disposition": 'attachment; filename="biometric_audit_logs.csv"',
+            "Cache-Control": "no-cache, no-store",
         },
     )
 
 
 @users_bp.post("/api/register_frame")
+@require_admin_auth
 def api_register_frame():
-    """Enroll a single angle (`front`, `left`, `right`) from a WebRTC browser camera."""
+    """Protected zero-photo enrollment of one WebRTC camera pose (`front`/`left`/`right`)."""
     svc = _service()
     max_bytes = svc.settings.max_upload_mb * 1024 * 1024
 
@@ -54,7 +82,6 @@ def api_register_frame():
 
     raw_name = str(request.form.get("name") or payload.get("name") or "")
     angle = str(request.form.get("angle") or payload.get("angle") or "").strip().lower()
-    finalize = bool(payload.get("finalize", False))
 
     check_liveness_raw = request.form.get(
         "check_liveness", payload.get("check_liveness", True)
@@ -78,18 +105,19 @@ def api_register_frame():
         angle=angle,
         frame=frame,
         check_liveness=check_liveness,
-        finalize=finalize,
     )
     return jsonify(body), code
 
 
 @users_bp.post("/api/register")
+@require_admin_auth
 def api_register():
     """
-    Enroll an authorized employee via:
-      1. Multipart upload of 3 photos (`front`, `left`, `right` or 3 `images`)
+    Protected zero-photo enrollment supporting:
+      1. Multipart upload of 3 poses (`front`, `left`, `right` or 3 `images`)
       2. Single-angle host camera capture (`mode="capture_angle"`, `angle=...`)
       3. Automatic 3-angle host camera capture (`mode="capture"`)
+    All images are processed strictly in RAM and never written to disk.
     """
     svc = _service()
     max_bytes = svc.settings.max_upload_mb * 1024 * 1024
@@ -106,7 +134,7 @@ def api_register():
 
     has_files = any(k in request.files for k in ("front", "left", "right", "images"))
 
-    # Mode 1: Multipart upload of 3 images
+    # Mode 1: Multipart upload of 3 images (processed strictly in RAM)
     if has_files:
         angle_frames = {}
         if all(angle in request.files for angle in REQUIRED_ANGLES):
@@ -141,7 +169,7 @@ def api_register():
         )
         return jsonify(body), code
 
-    # Mode 2 & 3: Host server webcam capture
+    # Mode 2 & 3: Host server webcam capture (processed strictly in RAM)
     mode = str(request.form.get("mode") or payload.get("mode") or "capture").strip().lower()
     check_liveness_raw = request.form.get(
         "check_liveness", payload.get("check_liveness", True)
@@ -170,7 +198,6 @@ def api_register():
             angle=angle,
             frame=frame,
             check_liveness=check_liveness,
-            finalize=bool(payload.get("finalize", False)),
         )
         return jsonify(body), code
 
@@ -178,7 +205,8 @@ def api_register():
         return jsonify({"ok": False, "error": f"Unsupported registration mode '{mode}'."}), 400
 
     try:
-        delay_sec = max(0.0, min(3.0, float(request.form.get("delay", payload.get("delay", 0.8)))))
+        raw_delay = float(request.form.get("delay", payload.get("delay", 0.8)))
+        delay_sec = max(0.0, min(3.0, raw_delay)) if math.isfinite(raw_delay) else 0.8
     except (TypeError, ValueError):
         delay_sec = 0.8
 

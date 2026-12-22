@@ -1,4 +1,4 @@
-# Environment & secrets (NEVER commit local credentials)
+# Environment & cryptographic secrets (NEVER commit local credentials)
 .env
 .env.*
 !.env.example
@@ -9,7 +9,7 @@ venv/
 env/
 ENV/
 
-# Python cache & test artifacts
+# Python cache & QA artifacts
 __pycache__/
 *.py[cod]
 *$py.class
@@ -17,20 +17,25 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
-# Private biometric photos & face caches (keep only .gitkeep)
+# Defensive biometric image & embedding cache exclusions (zero-photo architecture)
+authorized_faces/
 authorized_faces/*
-!authorized_faces/.gitkeep
+*.jpg
+*.jpeg
+*.png
+*.bmp
+*.webp
 *.pkl
 *.npz
 
-# Local audit logs & SQLite databases
+# Local databases & exported audit logs
 *.csv
 *.db
 *.sqlite
 *.sqlite3
 *.sqlite*
 
-# Pre-trained neural network binary weights (auto-fetched at runtime)
+# Pre-trained neural network binary weights (fetched at build/runtime)
 models/*.h5
 models/*.pth
 models/*.onnx
@@ -38,7 +43,7 @@ models/*.onnx
 *.pth
 *.onnx
 
-# OS & editor files
+# OS & editor metadata
 .DS_Store
 Thumbs.db
 .vscode/

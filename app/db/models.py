@@ -1,6 +1,20 @@
 """
-SQLAlchemy 2.x ORM models designed for seamless scaling from local SQLite
-to multi-user PostgreSQL and distributed IoT/edge camera nodes.
+Module Purpose:
+    SQLAlchemy 2.x ORM schema defining `User`, `FaceEmbedding`, `DeviceNode`,
+    and `AccessLog` tables for zero-photo biometric storage and multi-door
+    PostgreSQL / SQLite scalability.
+
+Invoked By:
+    `app/db/database.py` (DDL table initialization),
+    `app/services/access_service.py` (parameterized CRUD), and `tests/`.
+
+Dependencies & Data Flow:
+    Maps in-memory biometric entities (user identity, encrypted 512-D ArcFace
+    vectors, edge camera nodes, and immutable access audit records) to
+    relational tables with explicit foreign keys and cascading deletes.
+
+Configurable Parameters:
+    Schema is engine-agnostic and driven by `DATABASE_URL` via `DatabaseManager`.
 """
 
 from __future__ import annotations
@@ -20,15 +34,16 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
 def utc_now() -> datetime:
+    """Return timezone-aware UTC timestamp for consistent multi-region audit logs."""
     return datetime.now(timezone.utc)
 
 
 class Base(DeclarativeBase):
-    """Declarative base for all biometric access control ORM models."""
+    """Declarative base shared by all relational ORM models."""
 
 
 class User(Base):
-    """Enrolled employee / authorized person."""
+    """Registered individual authorized for biometric facility entry."""
 
     __tablename__ = "users"
 
@@ -53,7 +68,10 @@ class User(Base):
 
 
 class FaceEmbedding(Base):
-    """Stored 512-D CLAHE-normalized ArcFace template linked to a User."""
+    """
+    Zero-photo biometric template storing only a 512-D CLAHE-normalized ArcFace
+    vector (plaintext JSON or Fernet-encrypted token) with no raw image on disk.
+    """
 
     __tablename__ = "face_embeddings"
 
@@ -62,6 +80,7 @@ class FaceEmbedding(Base):
         Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
     angle: Mapped[str] = mapped_column(String(32), nullable=False)
+    # Logical template identifier (e.g., "Jane_Doe/front"); no filesystem image is persisted.
     image_rel_path: Mapped[str] = mapped_column(
         String(255), unique=True, nullable=False
     )
@@ -79,7 +98,7 @@ class FaceEmbedding(Base):
 
 
 class DeviceNode(Base):
-    """Registered edge / IoT camera terminal for multi-door deployments."""
+    """Registered IoT / edge camera terminal supporting multi-entrance deployments."""
 
     __tablename__ = "device_nodes"
 
@@ -105,7 +124,7 @@ class DeviceNode(Base):
 
 
 class AccessLog(Base):
-    """Immutable biometric entry audit record (mirrored to access_log.csv)."""
+    """Immutable relational audit trail of verified access grant events."""
 
     __tablename__ = "access_logs"
 
